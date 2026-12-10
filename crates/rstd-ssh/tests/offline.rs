@@ -27,3 +27,22 @@ fn key_roundtrip_and_known_hosts() {
 fn private_key_rejects_garbage_and_encrypted() {
     assert!(PrivateKey::from_openssh("not a key").is_err());
 }
+
+#[test]
+fn generated_ed25519_key_round_trips_through_openssh_format() {
+    use rstd_ssh::PrivateKey;
+    let k = PrivateKey::generate_ed25519();
+    let text = k.to_openssh("test@rstd").unwrap();
+    assert!(text.starts_with("-----BEGIN OPENSSH PRIVATE KEY-----\n"));
+    let back = PrivateKey::from_openssh(&text).unwrap();
+    assert_eq!(back.public_openssh(), k.public_openssh());
+    assert_ne!(PrivateKey::generate_ed25519().public_openssh(), k.public_openssh());
+    // Optional cross-check with ssh-keygen when RSTD_SSH_KEYGEN_DIR is set.
+    if let Ok(dir) = std::env::var("RSTD_SSH_KEYGEN_DIR") {
+        let path = std::path::Path::new(&dir).join("gen_key");
+        std::fs::write(&path, &text).unwrap();
+        let out = std::process::Command::new("ssh-keygen").arg("-y").arg("-f").arg(&path).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8_lossy(&out.stdout).split_whitespace().take(2).collect::<Vec<_>>().join(" "), k.public_openssh());
+    }
+}
