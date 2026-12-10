@@ -25,8 +25,43 @@ fn rsa_aes256ctr_bcrypt() {
 }
 
 #[test]
-fn other_ciphers_are_refused_clearly() {
-    let key = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/enc_gcm.key")).unwrap();
-    let e = PrivateKey::from_openssh_with_passphrase(&key, Some("x")).unwrap_err().to_string();
-    assert!(e.contains("aes256-gcm"), "{e}");
+fn openssh_aead_ciphers() {
+    for n in ["enc_gcm256", "enc_gcm128", "enc_chacha"] {
+        check(n);
+    }
+}
+
+#[test]
+fn legacy_pem_aes_cbc() {
+    // ssh-keygen -m PEM (AES-128-CBC) and openssl rsa -traditional -aes256
+    check("pem_aes128");
+    check("pem_aes256");
+}
+
+#[test]
+fn pkcs8_pbes2() {
+    // openssl pkcs8 -topk8: PBKDF2 HMAC-SHA256 / AES-256-CBC, HMAC-SHA1 / AES-128-CBC, and Ed25519
+    for n in ["p8_rsa_sha256", "p8_rsa_sha1", "p8_ed25519"] {
+        check(n);
+    }
+}
+
+#[test]
+fn pkcs8_unencrypted() {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/");
+    let key = std::fs::read_to_string(format!("{dir}p8_plain_rsa.key")).unwrap();
+    let want = std::fs::read_to_string(format!("{dir}p8_plain_rsa.pub")).unwrap();
+    assert_eq!(PrivateKey::from_openssh(&key).unwrap().public_openssh().trim(), want.trim());
+}
+
+#[test]
+fn unsupported_formats_are_refused_clearly() {
+    let key = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/pem_des3.key")).unwrap();
+    let e = PrivateKey::from_openssh_with_passphrase(&key, Some(PASS)).unwrap_err().to_string();
+    assert!(e.contains("DES-EDE3-CBC"), "{e}");
+    for n in ["enc_gcm256", "pem_aes128", "p8_rsa_sha256"] {
+        let key = std::fs::read_to_string(format!("{}/tests/data/{n}.key", env!("CARGO_MANIFEST_DIR"))).unwrap();
+        let e = PrivateKey::from_openssh_with_passphrase(&key, Some("wrong-secret-xyz")).unwrap_err().to_string();
+        assert!(!e.contains("wrong-secret-xyz"), "{e}");
+    }
 }

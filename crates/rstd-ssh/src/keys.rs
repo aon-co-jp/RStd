@@ -213,31 +213,34 @@ impl PrivateKey {
         Self::from_openssh_with_passphrase(text, None)
     }
 
-    /// Like [`PrivateKey::from_openssh`], but also decrypts `openssh-key-v1`
-    /// files protected with a passphrase (kdf `bcrypt`, cipher `aes256-ctr`
-    /// (the ssh-keygen default) or `aes128-ctr`). Encrypted PEM (PKCS#1 with
-    /// `Proc-Type`) and other ciphers return [`Error::Unsupported`]; a wrong
-    /// passphrase returns a protocol error.
+    /// Like [`PrivateKey::from_openssh`], but also decrypts files protected
+    /// with a passphrase:
+    /// - `openssh-key-v1` with kdf `bcrypt` and cipher aes256-ctr (the
+    ///   ssh-keygen default), aes128-ctr, aes256-gcm@openssh.com,
+    ///   aes128-gcm@openssh.com or chacha20-poly1305@openssh.com;
+    /// - legacy PEM `RSA PRIVATE KEY` with `Proc-Type: 4,ENCRYPTED` and
+    ///   `DEK-Info` AES-128-CBC or AES-256-CBC (OpenSSL `EVP_BytesToKey`, MD5);
+    /// - PKCS#8 `PRIVATE KEY` (RSA or Ed25519) and `ENCRYPTED PRIVATE KEY`
+    ///   (PBES2: PBKDF2 with HMAC-SHA256 or HMAC-SHA1, AES-128/256-CBC).
+    ///
+    /// Other ciphers (DES-EDE3-CBC, AES-192, scrypt, PBES1) return
+    /// [`Error::Unsupported`]; a wrong passphrase returns a protocol error
+    /// that never contains the passphrase.
     pub fn from_openssh_with_passphrase(text: &str, passphrase: Option<&str>) -> Result<Self> {
-        let pem = |label: &str| -> Option<Vec<u8>> {
-            let begin = format!("-----BEGIN {label}-----");
-            let end = format!("-----END {label}-----");
-            let lines: Vec<&str> = text.lines().map(str::trim).skip_while(|l| *l != begin).skip(1).take_while(|l| *l != end).collect();
-            if lines.is_empty() {
-                return None;
-            }
-            if lines.iter().any(|l| l.contains(':')) {
-                return Some(Vec::new()); // Proc-Type/DEK-Info: encrypted
-            }
-            b64_decode(&lines.concat())
-        };
-        if let Some(der) = pem("RSA PRIVATE KEY") {
-            if der.is_empty() {
-                return Err(Error::Unsupported("encrypted private keys (decrypt with ssh-keygen -p first)".into()));
-            }
-            let k = RsaPrivateKey::from_pkcs1_der(&der).ok_or_else(|| Error::Protocol("bad or unsupported RSA private key (2048 bits or more required)".into()))?;
+        if let Some((headers, der)) = pem_block(text, "RSA PRIVATE KEY") {
+            let der = decrypt_legacy_pem(&headers, der, passphrase)?;
+            let k = RsaPrivateKey::from_pkcs1_der(&der).ok_or_else(|| Error::Protocol(pem_err(&headers, "bad or unsupported RSA private key (2048 bits or more required)")))?;
             return Ok(PrivateKey { kind: Kind::Rsa(k) });
         }
+        if let Some((_, der)) = pem_block(text, "PRIVATE KEY") {
+            return Self::from_pkcs8_der(&der);
+        }
+        if let Some((_, der)) = pem_block(text, "ENCRYPTED PRIVATE KEY") {
+            let pass = passphrase.ok_or_else(|| Error::Unsupported("encrypted private key: a passphrase is required".into()))?;
+            let plain = pkcs8::decrypt(&der, pass.as_bytes())?;
+            return Self::from_pkcs8_der(&plain);
+        }
+        let pem = |label: &str| pem_block(text, label).map(|(_, d)| d);
         let data = pem("OPENSSH PRIVATE KEY").ok_or_else(|| Error::Protocol("bad base64 in private key".into()))?;
         const MAGIC: &[u8] = b"openssh-key-v1\0";
         if !data.starts_with(MAGIC) {
@@ -254,7 +257,7 @@ impl PrivateKey {
         let mut private = r.string()?.to_vec();
         match (cipher, kdf) {
             ("none", "none") => {}
-            ("aes256-ctr" | "aes128-ctr", "bcrypt") => {
+            ("aes256-ctr" | "aes128-ctr" | "aes256-gcm@openssh.com" | "aes128-gcm@openssh.com" | "chacha20-poly1305@openssh.com", "bcrypt") => {
                 let pass = passphrase.ok_or_else(|| Error::Unsupported("encrypted private key: a passphrase is required".into()))?;
                 let mut o = Reader::new(kdfopts);
                 let salt = o.string()?;
@@ -262,17 +265,45 @@ impl PrivateKey {
                 if rounds == 0 || rounds > 1 << 16 {
                     return proto("unreasonable bcrypt rounds in private key");
                 }
-                let klen = if cipher == "aes256-ctr" { 32 } else { 16 };
-                let mut km = vec![0u8; klen + 16];
+                // (key length, iv length) as in OpenSSH's cipher table.
+                let (klen, ivlen) = match cipher {
+                    "aes256-ctr" => (32, 16),
+                    "aes128-ctr" => (16, 16),
+                    "aes256-gcm@openssh.com" => (32, 12),
+                    "aes128-gcm@openssh.com" => (16, 12),
+                    _ => (64, 0),
+                };
+                let mut km = vec![0u8; klen + ivlen];
                 rstd_crypto::bcrypt_pbkdf(pass.as_bytes(), salt, rounds, &mut km).ok_or_else(|| Error::Protocol("bad bcrypt parameters".into()))?;
-                let iv: [u8; 16] = km[klen..].try_into().unwrap();
-                if private.len() % 16 != 0 {
-                    return proto("encrypted private key is not a whole number of blocks");
-                }
-                rstd_crypto::AesCtr::new(&km[..klen], &iv).apply(&mut private);
+                let wrong = || Error::Protocol("wrong passphrase (private key authentication tag differs)".into());
+                let ok = if cipher.ends_with("-ctr") {
+                    if private.len() % 16 != 0 {
+                        return proto("encrypted private key is not a whole number of blocks");
+                    }
+                    let iv: [u8; 16] = km[klen..].try_into().unwrap();
+                    rstd_crypto::AesCtr::new(&km[..klen], &iv).apply(&mut private);
+                    Ok(())
+                } else if cipher.contains("-gcm") {
+                    // The 16-byte tag follows the encrypted string.
+                    let tag: [u8; 16] = r.raw(16)?.try_into().unwrap();
+                    let iv: [u8; 12] = km[klen..].try_into().unwrap();
+                    if rstd_crypto::aes_gcm_decrypt(&km[..klen], &iv, &[], &mut private, &tag) { Ok(()) } else { Err(wrong()) }
+                } else {
+                    let tag = r.raw(16)?;
+                    let key: [u8; 64] = km[..64].try_into().unwrap();
+                    let sealed = [private.as_slice(), tag].concat();
+                    match rstd_crypto::OpenSshChaCha::new(&key).open_no_length(&sealed) {
+                        Some(p) => {
+                            private = p;
+                            Ok(())
+                        }
+                        None => Err(wrong()),
+                    }
+                };
                 for b in km.iter_mut() {
                     *b = 0;
                 }
+                ok?;
             }
             (c, k) => return Err(Error::Unsupported(format!("private key encryption {c} / kdf {k} (re-encrypt with ssh-keygen -p, which uses aes256-ctr)"))),
         }
@@ -301,5 +332,206 @@ impl PrivateKey {
             return proto("private key does not match its public key");
         }
         Ok(key)
+    }
+}
+
+/// Find a PEM block; returns its `Key: value` headers and the decoded body.
+fn pem_block(text: &str, label: &str) -> Option<(Vec<(String, String)>, Vec<u8>)> {
+    let begin = format!("-----BEGIN {label}-----");
+    let end = format!("-----END {label}-----");
+    let lines: Vec<&str> = text.lines().map(str::trim).skip_while(|l| *l != begin).skip(1).take_while(|l| *l != end).collect();
+    if lines.is_empty() {
+        return None;
+    }
+    let mut headers = Vec::new();
+    let mut body = String::new();
+    for l in lines {
+        if let Some((k, v)) = l.split_once(':') {
+            headers.push((k.trim().to_string(), v.trim().to_string()));
+        } else {
+            body.push_str(l);
+        }
+    }
+    Some((headers, b64_decode(&body).unwrap_or_default()))
+}
+
+fn pem_err(headers: &[(String, String)], msg: &str) -> String {
+    if headers.iter().any(|(k, _)| k == "DEK-Info") {
+        format!("{msg} (or wrong passphrase)")
+    } else {
+        msg.to_string()
+    }
+}
+
+/// Undo `Proc-Type: 4,ENCRYPTED` / `DEK-Info: AES-xxx-CBC,<iv hex>`.
+fn decrypt_legacy_pem(headers: &[(String, String)], der: Vec<u8>, passphrase: Option<&str>) -> Result<Vec<u8>> {
+    let Some((_, dek)) = headers.iter().find(|(k, _)| k == "DEK-Info") else {
+        return Ok(der);
+    };
+    let (alg, iv_hex) = dek.split_once(',').ok_or_else(|| Error::Protocol("bad DEK-Info".into()))?;
+    let klen = match alg {
+        "AES-128-CBC" => 16,
+        "AES-256-CBC" => 32,
+        other => return Err(Error::Unsupported(format!("PEM encryption {other} (re-encrypt with ssh-keygen -p)"))),
+    };
+    let pass = passphrase.ok_or_else(|| Error::Unsupported("encrypted private key: a passphrase is required".into()))?;
+    let iv = hex_decode(iv_hex).filter(|v| v.len() == 16).ok_or_else(|| Error::Protocol("bad DEK-Info IV".into()))?;
+    let iv: [u8; 16] = iv.try_into().unwrap();
+    let mut key = vec![0u8; klen];
+    rstd_crypto::evp_bytes_to_key_md5(pass.as_bytes(), &iv[..8], &mut key);
+    let out = cbc_unpad(&key, &iv, der);
+    for b in key.iter_mut() {
+        *b = 0;
+    }
+    out
+}
+
+/// AES-CBC decrypt and strip PKCS#7 padding.
+fn cbc_unpad(key: &[u8], iv: &[u8; 16], mut data: Vec<u8>) -> Result<Vec<u8>> {
+    if data.is_empty() || data.len() % 16 != 0 {
+        return proto("encrypted private key is not a whole number of blocks");
+    }
+    rstd_crypto::aes_cbc_decrypt(key, iv, &mut data);
+    let n = *data.last().unwrap() as usize;
+    if n == 0 || n > 16 || data[data.len() - n..].iter().any(|&b| b as usize != n) {
+        return proto("wrong passphrase (bad padding)");
+    }
+    data.truncate(data.len() - n);
+    Ok(data)
+}
+
+fn hex_decode(s: &str) -> Option<Vec<u8>> {
+    if s.len() % 2 != 0 {
+        return None;
+    }
+    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok()).collect()
+}
+
+/// Minimal DER reading for PKCS#8 (RFC 5958) and PBES2 (RFC 8018).
+mod pkcs8 {
+    use crate::{Error, Result};
+
+    pub(super) struct Der<'a> {
+        b: &'a [u8],
+    }
+
+    impl<'a> Der<'a> {
+        pub(super) fn new(b: &'a [u8]) -> Self {
+            Der { b }
+        }
+        pub(super) fn is_empty(&self) -> bool {
+            self.b.is_empty()
+        }
+        pub(super) fn peek(&self) -> Option<u8> {
+            self.b.first().copied()
+        }
+        /// Next TLV with the given tag; returns its contents.
+        pub(super) fn take(&mut self, tag: u8) -> Result<&'a [u8]> {
+            let bad = || Error::Protocol("bad DER in private key".into());
+            if self.b.len() < 2 || self.b[0] != tag {
+                return Err(bad());
+            }
+            let (len, hdr) = match self.b[1] {
+                l if l < 0x80 => (l as usize, 2),
+                0x81 if self.b.len() > 2 => (self.b[2] as usize, 3),
+                0x82 if self.b.len() > 3 => (((self.b[2] as usize) << 8) | self.b[3] as usize, 4),
+                0x83 if self.b.len() > 4 => (((self.b[2] as usize) << 16) | ((self.b[3] as usize) << 8) | self.b[4] as usize, 5),
+                _ => return Err(bad()),
+            };
+            if self.b.len() < hdr + len {
+                return Err(bad());
+            }
+            let v = &self.b[hdr..hdr + len];
+            self.b = &self.b[hdr + len..];
+            Ok(v)
+        }
+    }
+
+    // OIDs (DER contents)
+    pub(super) const RSA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01];
+    pub(super) const ED25519: &[u8] = &[0x2b, 0x65, 0x70];
+    const PBES2: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x05, 0x0d];
+    const PBKDF2: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x05, 0x0c];
+    const HMAC_SHA1: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x02, 0x07];
+    const HMAC_SHA256: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x02, 0x09];
+    const AES128_CBC: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x01, 0x02];
+    const AES256_CBC: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x01, 0x2a];
+
+    fn uint(b: &[u8]) -> Result<u32> {
+        if b.is_empty() || b.len() > 5 || (b.len() == 5 && b[0] != 0) {
+            return Err(Error::Unsupported("PBKDF2 parameter out of range".into()));
+        }
+        Ok(b.iter().fold(0u64, |a, &x| (a << 8) | x as u64) as u32)
+    }
+
+    /// EncryptedPrivateKeyInfo -> PrivateKeyInfo DER.
+    pub(super) fn decrypt(der: &[u8], pass: &[u8]) -> Result<Vec<u8>> {
+        let mut top = Der::new(der);
+        let mut epki = Der::new(top.take(0x30)?);
+        let mut alg = Der::new(epki.take(0x30)?);
+        let data = epki.take(0x04)?;
+        if alg.take(0x06)? != PBES2 {
+            return Err(Error::Unsupported("PKCS#8 encryption other than PBES2 (re-encrypt with ssh-keygen -p)".into()));
+        }
+        let mut params = Der::new(alg.take(0x30)?);
+        let mut kdf = Der::new(params.take(0x30)?);
+        let mut enc = Der::new(params.take(0x30)?);
+        if kdf.take(0x06)? != PBKDF2 {
+            return Err(Error::Unsupported("PKCS#8 key derivation other than PBKDF2 (for example scrypt)".into()));
+        }
+        let mut kp = Der::new(kdf.take(0x30)?);
+        let salt = kp.take(0x04)?;
+        let iterations = uint(kp.take(0x02)?)?;
+        if iterations == 0 || iterations > 10_000_000 {
+            return Err(Error::Protocol("unreasonable PBKDF2 iteration count".into()));
+        }
+        if kp.peek() == Some(0x02) {
+            kp.take(0x02)?; // keyLength (optional)
+        }
+        let prf = if kp.is_empty() {
+            rstd_crypto::Pbkdf2Prf::HmacSha1
+        } else {
+            let mut a = Der::new(kp.take(0x30)?);
+            match a.take(0x06)? {
+                HMAC_SHA256 => rstd_crypto::Pbkdf2Prf::HmacSha256,
+                HMAC_SHA1 => rstd_crypto::Pbkdf2Prf::HmacSha1,
+                _ => return Err(Error::Unsupported("PBKDF2 PRF other than HMAC-SHA256/SHA1".into())),
+            }
+        };
+        let klen = match enc.take(0x06)? {
+            AES128_CBC => 16,
+            AES256_CBC => 32,
+            _ => return Err(Error::Unsupported("PKCS#8 cipher other than AES-128/256-CBC".into())),
+        };
+        let iv: [u8; 16] = enc.take(0x04)?.try_into().map_err(|_| Error::Protocol("bad CBC IV".into()))?;
+        let mut key = vec![0u8; klen];
+        rstd_crypto::pbkdf2(prf, pass, salt, iterations, &mut key);
+        let out = super::cbc_unpad(&key, &iv, data.to_vec());
+        for b in key.iter_mut() {
+            *b = 0;
+        }
+        out
+    }
+}
+
+impl PrivateKey {
+    /// Unencrypted PKCS#8 `PrivateKeyInfo` holding an RSA or Ed25519 key.
+    fn from_pkcs8_der(der: &[u8]) -> Result<Self> {
+        let wrong = || Error::Protocol("bad PKCS#8 private key (or wrong passphrase)".into());
+        let mut top = pkcs8::Der::new(der);
+        let mut pki = pkcs8::Der::new(top.take(0x30).map_err(|_| wrong())?);
+        pki.take(0x02).map_err(|_| wrong())?;
+        let mut alg = pkcs8::Der::new(pki.take(0x30)?);
+        let oid = alg.take(0x06)?;
+        let inner = pki.take(0x04)?;
+        if oid == pkcs8::RSA {
+            let k = RsaPrivateKey::from_pkcs1_der(inner).ok_or_else(|| Error::Protocol("bad or unsupported RSA private key (2048 bits or more required)".into()))?;
+            return Ok(PrivateKey { kind: Kind::Rsa(k) });
+        }
+        if oid == pkcs8::ED25519 {
+            let seed: [u8; 32] = pkcs8::Der::new(inner).take(0x04)?.try_into().map_err(|_| Error::Protocol("bad Ed25519 private key".into()))?;
+            return Ok(Self::from_seed(seed));
+        }
+        Err(Error::Unsupported("PKCS#8 key type other than RSA and Ed25519".into()))
     }
 }
