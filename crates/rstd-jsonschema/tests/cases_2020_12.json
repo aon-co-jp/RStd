@@ -1,0 +1,85 @@
+[
+ {"description":"type integer","schema":{"type":"integer"},"tests":[
+  {"description":"int","data":1,"valid":true},{"description":"1.0 is int","data":1.0,"valid":true},
+  {"description":"float","data":1.1,"valid":false},{"description":"string","data":"1","valid":false},{"description":"null","data":null,"valid":false}]},
+ {"description":"type number","schema":{"type":"number"},"tests":[
+  {"description":"int","data":1,"valid":true},{"description":"float","data":1.5,"valid":true},{"description":"bool","data":true,"valid":false}]},
+ {"description":"multiple types","schema":{"type":["string","null"]},"tests":[
+  {"description":"string","data":"a","valid":true},{"description":"null","data":null,"valid":true},{"description":"obj","data":{},"valid":false},{"description":"array","data":[],"valid":false}]},
+ {"description":"enum","schema":{"enum":[1,"a",[1,2],{"x":null}]},"tests":[
+  {"description":"1","data":1,"valid":true},{"description":"1.0","data":1.0,"valid":true},{"description":"a","data":"a","valid":true},
+  {"description":"array","data":[1,2],"valid":true},{"description":"obj","data":{"x":null},"valid":true},
+  {"description":"other","data":4,"valid":false},{"description":"true vs 1","data":true,"valid":false},{"description":"obj diff","data":{"x":0},"valid":false}]},
+ {"description":"const false != 0","schema":{"const":false},"tests":[
+  {"description":"false","data":false,"valid":true},{"description":"0","data":0,"valid":false},{"description":"0.0","data":0.0,"valid":false}]},
+ {"description":"const object order","schema":{"const":{"a":1,"b":2}},"tests":[
+  {"description":"reordered","data":{"b":2,"a":1},"valid":true},{"description":"extra","data":{"a":1,"b":2,"c":3},"valid":false}]},
+ {"description":"properties+required+additional","schema":{"properties":{"foo":{"type":"integer"},"bar":{"type":"string"}},"required":["foo"],"additionalProperties":false},"tests":[
+  {"description":"ok","data":{"foo":1,"bar":"x"},"valid":true},{"description":"missing","data":{"bar":"x"},"valid":false},
+  {"description":"wrong type","data":{"foo":"1"},"valid":false},{"description":"extra","data":{"foo":1,"q":1},"valid":false},
+  {"description":"non-object ignored","data":[1],"valid":true}]},
+ {"description":"additionalProperties schema with patternProperties","schema":{"patternProperties":{"^v":{"type":"string"}},"additionalProperties":{"type":"boolean"}},"tests":[
+  {"description":"ok","data":{"vx":"s","q":true},"valid":true},{"description":"pattern bad","data":{"vx":1},"valid":false},{"description":"addl bad","data":{"q":1},"valid":false}]},
+ {"description":"prefixItems and items","schema":{"prefixItems":[{"type":"integer"},{"type":"string"}],"items":false},"tests":[
+  {"description":"exact","data":[1,"a"],"valid":true},{"description":"short","data":[1],"valid":true},
+  {"description":"extra","data":[1,"a",2],"valid":false},{"description":"wrong","data":["a",1],"valid":false}]},
+ {"description":"items schema","schema":{"items":{"type":"integer"}},"tests":[
+  {"description":"ok","data":[1,2],"valid":true},{"description":"bad","data":[1,"x"],"valid":false},{"description":"empty","data":[],"valid":true}]},
+ {"description":"min/maxItems","schema":{"minItems":1,"maxItems":2},"tests":[
+  {"description":"1","data":[1],"valid":true},{"description":"0","data":[],"valid":false},{"description":"3","data":[1,2,3],"valid":false}]},
+ {"description":"min/maxLength counts code points","schema":{"minLength":2,"maxLength":3},"tests":[
+  {"description":"2 emoji","data":"💩💩","valid":true},{"description":"1 emoji","data":"💩","valid":false},
+  {"description":"japanese 3","data":"日本語","valid":true},{"description":"4","data":"abcd","valid":false}]},
+ {"description":"pattern unanchored","schema":{"pattern":"a+b"},"tests":[
+  {"description":"inside","data":"xxaab","valid":true},{"description":"no","data":"ba","valid":false},{"description":"non-string ignored","data":1,"valid":true}]},
+ {"description":"pattern anchored class","schema":{"pattern":"^[a-z0-9_-]{3,16}$"},"tests":[
+  {"description":"ok","data":"user_name-1","valid":true},{"description":"short","data":"ab","valid":false},{"description":"upper","data":"Abc","valid":false}]},
+ {"description":"pattern alternation group","schema":{"pattern":"^(?:https?|ftp)://\\S+$"},"tests":[
+  {"description":"https","data":"https://x.y","valid":true},{"description":"ftp","data":"ftp://a","valid":true},{"description":"space","data":"http://a b","valid":false},{"description":"mailto","data":"mailto:a","valid":false}]},
+ {"description":"pattern escapes","schema":{"pattern":"^\\d{3}-\\d{4}$"},"tests":[
+  {"description":"zip","data":"123-4567","valid":true},{"description":"bad","data":"12-34567","valid":false}]},
+ {"description":"ReDoS-shaped pattern stays fast","schema":{"pattern":"^(a+)+$"},"tests":[
+  {"description":"long non-match","data":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa!","valid":false},{"description":"match","data":"aaaa","valid":true}]},
+ {"description":"minimum/maximum","schema":{"minimum":1.1,"maximum":3},"tests":[
+  {"description":"in","data":2,"valid":true},{"description":"boundary","data":3,"valid":true},{"description":"low","data":0.6,"valid":false},{"description":"high","data":3.5,"valid":false},{"description":"string ignored","data":"x","valid":true}]},
+ {"description":"exclusive bounds","schema":{"exclusiveMinimum":1,"exclusiveMaximum":3},"tests":[
+  {"description":"in","data":2,"valid":true},{"description":"eq min","data":1,"valid":false},{"description":"eq max","data":3,"valid":false}]},
+ {"description":"multipleOf int","schema":{"multipleOf":2},"tests":[
+  {"description":"10","data":10,"valid":true},{"description":"7","data":7,"valid":false},{"description":"0","data":0,"valid":true}]},
+ {"description":"multipleOf small float","schema":{"multipleOf":0.0001},"tests":[
+  {"description":"0.0075","data":0.0075,"valid":true},{"description":"0.00751","data":0.00751,"valid":false}]},
+ {"description":"multipleOf float overflow","schema":{"type":"integer","multipleOf":0.123456789},"tests":[
+  {"description":"1e308","data":1e308,"valid":false}]},
+ {"description":"allOf","schema":{"allOf":[{"type":"integer"},{"minimum":2}]},"tests":[
+  {"description":"ok","data":3,"valid":true},{"description":"fails 2nd","data":1,"valid":false},{"description":"fails 1st","data":2.5,"valid":false}]},
+ {"description":"anyOf","schema":{"anyOf":[{"type":"integer"},{"minimum":2}]},"tests":[
+  {"description":"first","data":1,"valid":true},{"description":"second","data":2.5,"valid":true},{"description":"neither","data":1.5,"valid":false}]},
+ {"description":"oneOf","schema":{"oneOf":[{"type":"integer"},{"minimum":2}]},"tests":[
+  {"description":"first only","data":1,"valid":true},{"description":"second only","data":2.5,"valid":true},{"description":"both","data":3,"valid":false},{"description":"neither","data":1.5,"valid":false}]},
+ {"description":"not","schema":{"not":{"type":"integer"}},"tests":[
+  {"description":"string","data":"x","valid":true},{"description":"int","data":1,"valid":false}]},
+ {"description":"boolean schemas","schema":{"properties":{"yes":true,"no":false}},"tests":[
+  {"description":"yes","data":{"yes":1},"valid":true},{"description":"no","data":{"no":1},"valid":false}]},
+ {"description":"$ref to $defs","schema":{"$defs":{"pos":{"type":"integer","minimum":0}},"properties":{"n":{"$ref":"#/$defs/pos"}}},"tests":[
+  {"description":"ok","data":{"n":1},"valid":true},{"description":"neg","data":{"n":-1},"valid":false}]},
+ {"description":"$ref with sibling keywords (2020-12 applies both)","schema":{"$defs":{"i":{"type":"integer"}},"$ref":"#/$defs/i","maximum":5},"tests":[
+  {"description":"ok","data":3,"valid":true},{"description":"too big","data":7,"valid":false},{"description":"not int","data":"a","valid":false}]},
+ {"description":"recursive $ref to root","schema":{"properties":{"child":{"$ref":"#"}},"additionalProperties":false},"tests":[
+  {"description":"nested","data":{"child":{"child":{}}},"valid":true},{"description":"bad deep","data":{"child":{"child":{"x":1}}},"valid":false}]},
+ {"description":"$ref escaped pointer","schema":{"$defs":{"a/b":{"type":"string"},"c~d":{"type":"integer"},"e%f":{"type":"null"}},"properties":{"s":{"$ref":"#/$defs/a~1b"},"i":{"$ref":"#/$defs/c~0d"},"n":{"$ref":"#/$defs/e%25f"}}},"tests":[
+  {"description":"ok","data":{"s":"x","i":1,"n":null},"valid":true},{"description":"slash bad","data":{"s":1},"valid":false},{"description":"tilde bad","data":{"i":"x"},"valid":false},{"description":"percent bad","data":{"n":1},"valid":false}]},
+ {"description":"$anchor","schema":{"$defs":{"x":{"$anchor":"num","type":"number"}},"$ref":"#num"},"tests":[
+  {"description":"ok","data":1,"valid":true},{"description":"bad","data":"a","valid":false}]},
+ {"description":"uniqueItems","schema":{"uniqueItems":true},"tests":[
+  {"description":"unique","data":[1,2],"valid":true},{"description":"dup 1 and 1.0","data":[1,1.0],"valid":false},{"description":"dup obj","data":[{"a":1,"b":2},{"b":2,"a":1}],"valid":false},{"description":"false vs 0","data":[false,0],"valid":true}]},
+ {"description":"contains min/max","schema":{"contains":{"const":1},"minContains":2,"maxContains":3},"tests":[
+  {"description":"2","data":[1,1,2],"valid":true},{"description":"1","data":[1,2],"valid":false},{"description":"4","data":[1,1,1,1],"valid":false}]},
+ {"description":"if/then/else","schema":{"if":{"type":"integer"},"then":{"minimum":0},"else":{"type":"string"}},"tests":[
+  {"description":"int ok","data":1,"valid":true},{"description":"int neg","data":-1,"valid":false},{"description":"str","data":"x","valid":true},{"description":"null","data":null,"valid":false}]},
+ {"description":"dependentRequired","schema":{"dependentRequired":{"bar":["foo"]}},"tests":[
+  {"description":"neither","data":{},"valid":true},{"description":"both","data":{"foo":1,"bar":2},"valid":true},{"description":"missing","data":{"bar":2},"valid":false}]},
+ {"description":"propertyNames","schema":{"propertyNames":{"maxLength":3}},"tests":[
+  {"description":"short","data":{"ab":1},"valid":true},{"description":"long","data":{"abcd":1},"valid":false}]},
+ {"description":"min/maxProperties","schema":{"minProperties":1,"maxProperties":1},"tests":[
+  {"description":"1","data":{"a":1},"valid":true},{"description":"0","data":{},"valid":false},{"description":"2","data":{"a":1,"b":2},"valid":false}]}
+]

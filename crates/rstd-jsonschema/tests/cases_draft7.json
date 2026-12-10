@@ -1,0 +1,16 @@
+[
+ {"description":"items array is tuple + additionalItems","schema":{"$schema":"http://json-schema.org/draft-07/schema#","items":[{"type":"integer"}],"additionalItems":{"type":"string"}},"tests":[
+  {"description":"ok","data":[1,"a","b"],"valid":true},{"description":"bad first","data":["a"],"valid":false},{"description":"bad extra","data":[1,2],"valid":false}]},
+ {"description":"items single schema","schema":{"$schema":"http://json-schema.org/draft-07/schema#","items":{"type":"integer"}},"tests":[
+  {"description":"ok","data":[1,2],"valid":true},{"description":"bad","data":[1,"a"],"valid":false}]},
+ {"description":"$ref ignores siblings","schema":{"$schema":"http://json-schema.org/draft-07/schema#","definitions":{"i":{"type":"integer"}},"properties":{"x":{"$ref":"#/definitions/i","maximum":5}}},"tests":[
+  {"description":"sibling ignored","data":{"x":7},"valid":true},{"description":"ref applies","data":{"x":"a"},"valid":false}]},
+ {"description":"dependencies array and schema","schema":{"$schema":"http://json-schema.org/draft-07/schema#","dependencies":{"a":["b"],"c":{"required":["d"]}}},"tests":[
+  {"description":"ok","data":{"a":1,"b":1,"c":1,"d":1},"valid":true},{"description":"a no b","data":{"a":1},"valid":false},{"description":"c no d","data":{"c":1},"valid":false}]},
+ {"description":"contains","schema":{"$schema":"http://json-schema.org/draft-07/schema#","contains":{"minimum":5}},"tests":[
+  {"description":"has","data":[1,6],"valid":true},{"description":"none","data":[1],"valid":false},{"description":"empty","data":[],"valid":false}]},
+ {"description":"location-independent $id","schema":{"$schema":"http://json-schema.org/draft-07/schema#","definitions":{"A":{"$id":"#foo","type":"integer"}},"allOf":[{"$ref":"#foo"}]},"tests":[
+  {"description":"ok","data":1,"valid":true},{"description":"bad","data":"a","valid":false}]},
+ {"description":"required/properties/enum/oneOf","schema":{"$schema":"http://json-schema.org/draft-07/schema#","required":["k"],"properties":{"k":{"enum":["a","b"]},"v":{"oneOf":[{"type":"string"},{"type":"integer"}]}}},"tests":[
+  {"description":"ok","data":{"k":"a","v":1},"valid":true},{"description":"enum bad","data":{"k":"c"},"valid":false},{"description":"missing","data":{},"valid":false}]}
+]
