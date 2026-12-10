@@ -3,7 +3,8 @@
 //!
 //! 対応: リテラル, `.`, `[...]`/`[^...]`(範囲), `\d \D \w \W \s \S`, エスケープ,
 //! `^ $`, `( )`, `(?: )`, `|`, `* + ? {n} {n,} {n,m}`(と `?` 付きの非貪欲)。
-//! 非対応(エラー): 先読み/後読み, 後方参照, 名前付きグループ, `\b`, `\p{..}` など。
+//! `\p{L}`・`\p{Lu}`・`\p{Ll}`・`\p{N}`(とその長い名前、`\P`)は char の分類で近似する。
+//! 非対応(エラー): 先読み/後読み, 後方参照, 名前付きグループ, `\b`, その他の `\p{..}` など。
 //! 照合は未アンカーの検索。位置集合で評価するので最悪でも多項式時間。手数の上限を超えたら `Err(TooComplex)`。
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,6 +30,16 @@ enum ClassItem {
     Digit(bool),
     Word(bool),
     Space(bool),
+    /// `\p{..}` / `\P{..}`(近似: Letter は char::is_alphabetic など)
+    Prop(PropKind, bool),
+}
+
+#[derive(Debug, Clone, Copy)]
+enum PropKind {
+    Letter,
+    Upper,
+    Lower,
+    Number,
 }
 
 #[derive(Debug, Clone)]
@@ -196,6 +207,23 @@ impl<'a> Parser<'a> {
             'v' => Node::Char('\x0b'),
             '0' => Node::Char('\0'),
             'b' if in_class => Node::Char('\x08'),
+            'p' | 'P' => {
+                if self.peek() != Some('{') {
+                    return Err(RegexError::Syntax("\\p needs {..}".into()));
+                }
+                let start = self.i + 1;
+                let end = start + self.c[start..].iter().position(|&x| x == '}').ok_or_else(|| RegexError::Syntax("missing '}'".into()))?;
+                let name: String = self.c[start..end].iter().collect();
+                self.i = end + 1;
+                let k = match name.as_str() {
+                    "L" | "Letter" => PropKind::Letter,
+                    "Lu" | "Uppercase_Letter" => PropKind::Upper,
+                    "Ll" | "Lowercase_Letter" => PropKind::Lower,
+                    "N" | "Number" | "Nd" | "Decimal_Number" | "digit" => PropKind::Number,
+                    _ => return Err(RegexError::Unsupported(format!("unicode property \\p{{{name}}}"))),
+                };
+                cls(ClassItem::Prop(k, c == 'p'))
+            }
             'x' => Node::Char(self.hex(2)?),
             'u' => Node::Char(self.hex(4)?),
             c if c.is_ascii_alphanumeric() => {
@@ -268,6 +296,14 @@ fn class_has(items: &[ClassItem], c: char) -> bool {
         ClassItem::Digit(p) => c.is_ascii_digit() == p,
         ClassItem::Word(p) => (c.is_ascii_alphanumeric() || c == '_') == p,
         ClassItem::Space(p) => is_space(c) == p,
+        ClassItem::Prop(k, p) => {
+            (match k {
+                PropKind::Letter => c.is_alphabetic() && !c.is_numeric(),
+                PropKind::Upper => c.is_uppercase(),
+                PropKind::Lower => c.is_lowercase(),
+                PropKind::Number => c.is_numeric(),
+            }) == p
+        }
     })
 }
 
