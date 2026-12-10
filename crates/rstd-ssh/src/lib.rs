@@ -24,7 +24,9 @@
 pub mod client;
 pub mod keys;
 pub mod known_hosts;
+pub mod server;
 pub mod sftp;
+pub mod sftp_server;
 mod transport;
 mod wire;
 
