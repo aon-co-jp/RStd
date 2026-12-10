@@ -1,0 +1,10 @@
+[package]
+name = "rstd-walk"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+license = "MIT OR Apache-2.0"
+description = "Dependency-free recursive directory walker with a walkdir-compatible API (RStd)."
+
+[lib]
+name = "walkdir"
