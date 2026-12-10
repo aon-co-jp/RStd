@@ -111,3 +111,17 @@ fn os_random_differs() {
     os_random(&mut b);
     assert_ne!(a, b);
 }
+
+#[test]
+fn chacha_block_words_matches_chacha20_block() {
+    let key: [u8; 32] = core::array::from_fn(|i| i as u8 * 7 + 1);
+    for (counter, stream) in [(0u64, 0u64), (1, 0), (0x1_0000_0005, 0x0102030405060708)] {
+        let mut nonce = [0u8; 12];
+        nonce[..4].copy_from_slice(&((counter >> 32) as u32).to_le_bytes());
+        nonce[4..].copy_from_slice(&stream.to_le_bytes());
+        let a = rstd_crypto::chacha20_block(&key, counter as u32, &nonce);
+        let w = rstd_crypto::chacha_block_words(&key, counter, stream, 10);
+        let b: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
+        assert_eq!(&a[..], &b[..]);
+    }
+}

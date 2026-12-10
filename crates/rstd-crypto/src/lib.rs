@@ -686,3 +686,40 @@ impl Sha1 {
         s.finalize()
     }
 }
+
+// ---------------------------------------------------------------- ChaCha (any rounds, 64-bit counter)
+
+/// One ChaCha block as 16 little-endian words, with a 64-bit block counter
+/// (words 12-13) and a 64-bit stream id (words 14-15), the layout used by the
+/// original ChaCha and by `rand`'s ChaCha RNGs. `double_rounds` is 10 for
+/// ChaCha20, 6 for ChaCha12, 4 for ChaCha8. For ChaCha20 this equals
+/// [`chacha20_block`] with nonce = counter_hi || stream (checked in tests).
+pub fn chacha_block_words(key: &[u8; 32], counter: u64, stream: u64, double_rounds: usize) -> [u32; 16] {
+    let mut st = [0u32; 16];
+    st[0] = 0x61707865;
+    st[1] = 0x3320646e;
+    st[2] = 0x79622d32;
+    st[3] = 0x6b206574;
+    for i in 0..8 {
+        st[4 + i] = u32::from_le_bytes([key[4 * i], key[4 * i + 1], key[4 * i + 2], key[4 * i + 3]]);
+    }
+    st[12] = counter as u32;
+    st[13] = (counter >> 32) as u32;
+    st[14] = stream as u32;
+    st[15] = (stream >> 32) as u32;
+    let mut w = st;
+    for _ in 0..double_rounds {
+        qr(&mut w, 0, 4, 8, 12);
+        qr(&mut w, 1, 5, 9, 13);
+        qr(&mut w, 2, 6, 10, 14);
+        qr(&mut w, 3, 7, 11, 15);
+        qr(&mut w, 0, 5, 10, 15);
+        qr(&mut w, 1, 6, 11, 12);
+        qr(&mut w, 2, 7, 8, 13);
+        qr(&mut w, 3, 4, 9, 14);
+    }
+    for i in 0..16 {
+        w[i] = w[i].wrapping_add(st[i]);
+    }
+    w
+}

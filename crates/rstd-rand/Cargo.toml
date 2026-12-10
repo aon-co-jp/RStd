@@ -1,0 +1,17 @@
+[package]
+name = "rstd-rand"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+license = "MIT OR Apache-2.0"
+description = "rand 0.10-compatible random numbers on rstd-crypto (OS randomness, ChaCha12, Xoshiro256++) (RStd)."
+
+[lib]
+name = "rand"
+
+[dependencies]
+rstd-crypto = { path = "../rstd-crypto" }
+
+[dev-dependencies]
+# Used only by tests to compare output against the reference implementation.
+rand_ref = { package = "rand", version = "=0.10.5", features = ["std_rng"] }
