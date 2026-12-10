@@ -13,6 +13,8 @@ mod aes;
 mod curve25519;
 mod openssh_chacha;
 mod sha512;
+mod rsa;
+pub use rsa::{RsaHash, RsaPrivateKey, RsaPublicKey};
 pub use curve25519::{ed25519_public, ed25519_sign, ed25519_verify, x25519, x25519_public, x25519_shared, X25519_BASEPOINT};
 pub use aes::{Aes, AesCtr};
 pub use openssh_chacha::OpenSshChaCha;

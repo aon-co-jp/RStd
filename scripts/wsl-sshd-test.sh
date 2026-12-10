@@ -9,12 +9,14 @@ D=$(mktemp -d /tmp/rstd-sshd.XXXXXX)
 ssh-keygen -q -t ed25519 -N "" -f "$D/host_ed25519"
 ssh-keygen -q -t ed25519 -N "" -f "$D/client_ed25519"
 ssh-keygen -q -t ed25519 -N "" -f "$D/other_ed25519"
+ssh-keygen -q -t rsa -b 3072 -m PEM -N "" -f "$D/client_rsa_pem"
+ssh-keygen -q -t rsa -b 2048 -N "" -f "$D/client_rsa_openssh"
 USER_NAME=rstdtest
 id "$USER_NAME" >/dev/null 2>&1 || useradd -m -s /bin/sh "$USER_NAME"
 passwd -d "$USER_NAME" >/dev/null 2>&1 || true
 usermod -p '*' "$USER_NAME"
 H=$(getent passwd "$USER_NAME" | cut -d: -f6)
-mkdir -p "$H/.ssh"; cp "$D/client_ed25519.pub" "$H/.ssh/authorized_keys"
+mkdir -p "$H/.ssh"; cat "$D/client_ed25519.pub" "$D/client_rsa_pem.pub" "$D/client_rsa_openssh.pub" > "$H/.ssh/authorized_keys"
 chown -R "$USER_NAME" "$H/.ssh"; chmod 700 "$H/.ssh"; chmod 600 "$H/.ssh/authorized_keys"
 mkdir -p /run/sshd
 cat > "$D/sshd_config" <<CFG
@@ -29,7 +31,7 @@ PubkeyAuthentication yes
 UsePAM no
 KexAlgorithms curve25519-sha256,curve25519-sha256@libssh.org
 HostKeyAlgorithms ssh-ed25519
-PubkeyAcceptedAlgorithms ssh-ed25519
+PubkeyAcceptedAlgorithms ssh-ed25519,rsa-sha2-256
 Ciphers chacha20-poly1305@openssh.com
 Subsystem sftp /usr/lib/openssh/sftp-server
 LogLevel VERBOSE
@@ -39,6 +41,7 @@ CFG
 sleep 1; cp "$D/sshd.pid" /tmp/rstd-sshd.pid
 mkdir -p "$OUT"
 cp "$D/client_ed25519" "$OUT/id_ed25519"
+cp "$D/client_rsa_pem" "$OUT/id_rsa_pem"; cp "$D/client_rsa_openssh" "$OUT/id_rsa"
 echo "[127.0.0.1]:$PORT $(cut -d' ' -f1,2 "$D/host_ed25519.pub")" > "$OUT/known_hosts"
 echo "[127.0.0.1]:$PORT $(cut -d' ' -f1,2 "$D/other_ed25519.pub")" > "$OUT/wrong_known_hosts"
 echo "$USER_NAME" > "$OUT/user"; echo "$PORT" > "$OUT/port"; echo "$D" > "$OUT/sshd_dir"

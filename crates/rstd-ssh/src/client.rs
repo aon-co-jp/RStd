@@ -329,14 +329,15 @@ impl Handle {
     /// Public-key authentication (signature sent directly, no probe).
     /// Returns `Ok(false)` if the server refused the key.
     pub fn authenticate_publickey(&mut self, user: &str, key: &PrivateKey) -> Result<bool> {
-        let blob = key.public_key().to_blob();
+        let blob = key.public_blob();
+        let alg = key.algorithm();
         let mut signed = Writer::new();
         signed.string(&self.session_id).byte(msg::USERAUTH_REQUEST).str(user).str("ssh-connection");
-        signed.str("publickey").bool(true).str(ED25519).string(&blob);
+        signed.str("publickey").bool(true).str(alg).string(&blob);
         let sig = key.sign_ssh(&signed.0);
         let mut w = Writer::new();
         w.byte(msg::USERAUTH_REQUEST).str(user).str("ssh-connection").str("publickey").bool(true);
-        w.str(ED25519).string(&blob).string(&sig);
+        w.str(alg).string(&blob).string(&sig);
         self.t.send(&w.0)?;
         loop {
             let p = self.next()?;
