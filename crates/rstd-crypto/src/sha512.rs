@@ -157,3 +157,52 @@ impl HmacSha512 {
         m.finalize()
     }
 }
+
+macro_rules! sha512_variant {
+    ($name:ident, $len:expr, $doc:expr, [$($iv:expr),*]) => {
+        #[doc = $doc]
+        #[derive(Clone)]
+        pub struct $name(Sha512);
+
+        impl Default for $name {
+            fn default() -> Self {
+                Self::new()
+            }
+        }
+
+        impl $name {
+            pub fn new() -> Self {
+                let mut s = Sha512::new();
+                s.h = [$($iv),*];
+                $name(s)
+            }
+            pub fn update(&mut self, data: &[u8]) {
+                self.0.update(data)
+            }
+            pub fn finalize(self) -> [u8; $len] {
+                let full = self.0.finalize();
+                let mut out = [0u8; $len];
+                out.copy_from_slice(&full[..$len]);
+                out
+            }
+            pub fn digest(data: &[u8]) -> [u8; $len] {
+                let mut s = Self::new();
+                s.update(data);
+                s.finalize()
+            }
+        }
+    };
+}
+
+sha512_variant!(Sha384, 48, "SHA-384 (FIPS 180-4).", [
+    0xcbbb9d5dc1059ed8, 0x629a292a367cd507, 0x9159015a3070dd17, 0x152fecd8f70e5939,
+    0x67332667ffc00b31, 0x8eb44a8768581511, 0xdb0c2e0d64f98fa7, 0x47b5481dbefa4fa4
+]);
+sha512_variant!(Sha512_256, 32, "SHA-512/256 (FIPS 180-4).", [
+    0x22312194fc2bf72c, 0x9f555fa3c84c64c2, 0x2393b86b6f53b151, 0x963877195940eabd,
+    0x96283ee2a88effe3, 0xbe5e1e2553863992, 0x2b0199fc2c85b8aa, 0x0eb72ddc81c52ca2
+]);
+sha512_variant!(Sha512_224, 28, "SHA-512/224 (FIPS 180-4).", [
+    0x8c3d37c819544da2, 0x73e1996689dcd4d6, 0x1dfab7ae32ff9c82, 0x679dd514582f9fcf,
+    0x0f6d2b697bd44da8, 0x77e36f7304c48942, 0x3f9d85a86a1d36c8, 0x1112e6ad91d692a1
+]);
