@@ -24,6 +24,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod formats;
 pub mod regex;
 
 use regex::Regex;
@@ -107,6 +108,8 @@ pub struct Validator {
     node_draft: HashMap<usize, Draft>,
     /// メタスキーマの `$vocabulary` に validation が無い
     no_validation: bool,
+    /// `format` を検査する(既定は注釈のみ)
+    assert_formats: bool,
 }
 
 /// 1 回で検証して真偽だけ返す。 / One-shot boolean check.
@@ -451,6 +454,8 @@ impl Ann {
 
 struct Ctx<'v> {
     errs: Vec<ValidationError>,
+    /// 正規表現の手数切れなど、判定できなかった(`not` などで反転させてはいけない)
+    hard: bool,
     fast: bool,
     scope: Vec<&'v str>,
     drafts: Vec<Draft>,
@@ -487,6 +492,7 @@ impl Validator {
             broken: HashMap::new(),
             node_draft: HashMap::new(),
             no_validation: false,
+            assert_formats: false,
         };
         let mut ix = Indexer {
             node_draft: HashMap::new(),
@@ -566,6 +572,9 @@ impl Validator {
                         }
                     }
                     no_validation = !voc.iter().any(|(u, _)| u.ends_with("/vocab/validation"));
+                    if voc.iter().any(|(u, _)| u.ends_with("/vocab/format-assertion")) {
+                        v.assert_formats = true;
+                    }
                 }
             }
         }
@@ -599,6 +608,13 @@ impl Validator {
         }
     }
 
+    /// `format` を検査するかどうか(既定は false: 注釈として扱う)。
+    /// Whether to assert `format` (default false: annotation only).
+    pub fn assert_formats(mut self, on: bool) -> Self {
+        self.assert_formats = on;
+        self
+    }
+
     /// 再帰の深さ上限を変える。 / Change the recursion depth limit.
     pub fn max_depth(mut self, depth: usize) -> Self {
         self.max_depth = depth;
@@ -614,24 +630,30 @@ impl Validator {
     }
 
     pub fn is_valid(&self, instance: &LightValue) -> bool {
-        let mut cx = Ctx { errs: Vec::new(), fast: true, scope: Vec::new(), drafts: Vec::new() };
+        let mut cx = Ctx { errs: Vec::new(), hard: false, fast: true, scope: Vec::new(), drafts: Vec::new() };
         self.check(&self.docs[0], instance, &mut String::new(), "", 0, &mut cx);
         cx.errs.is_empty()
     }
 
     /// すべてのエラーを集める。 / Collect every error.
     pub fn validate(&self, instance: &LightValue) -> Result<(), Vec<ValidationError>> {
-        let mut cx = Ctx { errs: Vec::new(), fast: false, scope: Vec::new(), drafts: Vec::new() };
+        let mut cx = Ctx { errs: Vec::new(), hard: false, fast: false, scope: Vec::new(), drafts: Vec::new() };
         self.check(&self.docs[0], instance, &mut String::new(), "", 0, &mut cx);
         if cx.errs.is_empty() { Ok(()) } else { Err(cx.errs) }
     }
 
     /// 下位スキーマを試す(エラーは捨て、成否と注釈を返す)。
     fn try_sub<'v>(&'v self, s: &'v LightValue, inst: &LightValue, ip: &str, sp: &str, depth: usize, cx: &mut Ctx<'v>) -> (bool, Ann) {
-        let mut sub = Ctx { errs: Vec::new(), fast: true, scope: std::mem::take(&mut cx.scope), drafts: std::mem::take(&mut cx.drafts) };
+        let mut sub = Ctx { errs: Vec::new(), hard: false, fast: true, scope: std::mem::take(&mut cx.scope), drafts: std::mem::take(&mut cx.drafts) };
         let ann = self.check(s, inst, &mut ip.to_string(), sp, depth, &mut sub);
         cx.scope = sub.scope;
         cx.drafts = sub.drafts;
+        if sub.hard {
+            // 判定不能は成否に関わらず外へ出す(他実装の #1715: `not` が反転して通してしまう誤り)。
+            cx.hard = true;
+            cx.errs.extend(sub.errs);
+            return (false, Ann::default());
+        }
         (sub.errs.is_empty(), ann)
     }
 
@@ -813,6 +835,11 @@ impl Validator {
             }
         }
 
+        if let (true, LightValue::Str(st), Some(f)) = (self.assert_formats, inst, get("format").and_then(|f| f.as_str())) {
+            if formats::check(f, st) == Some(false) {
+                fail!("format", "string is not a valid '{f}'");
+            }
+        }
         match inst {
             LightValue::Number(x) if val => {
                 let x = *x;
@@ -867,7 +894,10 @@ impl Validator {
                     match self.regexes.get(p).map(|r| r.is_match(st)) {
                         Some(Ok(true)) => {}
                         Some(Ok(false)) => fail!("pattern", "string does not match pattern '{p}'"),
-                        Some(Err(e)) => fail!("pattern", "pattern '{p}': {e}"),
+                        Some(Err(e)) => {
+                            cx.hard = true;
+                            fail!("pattern", "pattern '{p}': {e}")
+                        }
                         None => fail!("pattern", "pattern '{p}' was not compiled"),
                     }
                 }
@@ -1024,7 +1054,17 @@ impl Validator {
                     }
                     if let Some(pp) = pprops {
                         for (pat, sch) in pp {
-                            if self.regexes.get(pat.as_str()).and_then(|r| r.is_match(k).ok()) == Some(true) {
+                            let hit = match self.regexes.get(pat.as_str()).map(|r| r.is_match(k)) {
+                                Some(Ok(b)) => b,
+                                Some(Err(e)) => {
+                                    cx.hard = true;
+                                    ip.truncate(base);
+                                    fail!("patternProperties", "pattern '{pat}': {e}");
+                                    false
+                                }
+                                None => false,
+                            };
+                            if hit {
                                 matched = true;
                                 ann.props.insert(k.clone());
                                 let n0 = cx.errs.len();
