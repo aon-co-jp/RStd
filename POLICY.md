@@ -10,6 +10,7 @@
 - 実測(`cargo test`)してから「完了」と書く。秘密は書かない。`.tmp-*` は add しない。
 - push 前に `git fetch` して origin/main に rebase する(複数セッションが workspace の members を編集する)。
 - 例外として自前の RJSON(`default-features = false`、依存ゼロ)だけは依存してよい。rstd-jsonschema は serde_json を使わず RJSON の `LightValue` を使う。API は jsonschema と同じ形ではないので差し替えは PORTING の対応表で行う。扱えない正規表現や外部 `$ref` は黙って通さず、スキーマ読み込み時にエラーにする。
+- 他実装や仕様を調べたら、出典 URL と取り入れた点・理由を PORTING に日英で残す。外部のコードは写さず、ライセンスを確かめる。
 - README・CLAUDE・PORTING・POLICY は日英で更新する。
 
 **English**
@@ -19,6 +20,7 @@
 - Randomness (nonces, keys) comes from the OS every time, with no in-process state, so forks never reuse nonces.
 - Write output-comparison tests against the original crate, pulled in only as a dev-dependency for comparison, never as a normal dependency (rstd-url compares with url 2.5.8).
 - Exception: our own RJSON (`default-features = false`, dependency-free) is allowed. rstd-jsonschema uses RJSON `LightValue`, never serde_json. Its API is not jsonschema-shaped, so migrate with the table in PORTING. Unsupported regex syntax and external `$ref` fail at schema load time instead of passing silently.
+- When researching other implementations or the spec, record source URLs and what was adopted and why in PORTING (ja/en). Never copy external code; check licences.
 - SSH host keys are always checked against known_hosts; never add an accept-anything path. Interop is measured against real OpenSSH on 127.0.0.1 with throwaway keys. At each milestone, research the latest OpenSSH releases, SSH vulnerabilities and RFCs/drafts (JP/EN) and log sources and what was adopted in PORTING (no copied code).
 - Run `cargo test` before claiming done. Never commit secrets. Never add `.tmp-*`.
 - `git fetch` and rebase onto origin/main before pushing (several sessions edit workspace members).

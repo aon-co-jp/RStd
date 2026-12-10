@@ -118,3 +118,20 @@
 | [RUSTSEC-2026-0097 (rand)](https://rustsec.org/advisories/RUSTSEC-2026-0097) | rand's `rng()`/`thread_rng` is unsound together with a custom logger | The coming rstd-rand will not call out to logging or other foreign code while generating, and will draw from the OS RNG (rstd-crypto) directly |
 
 **Note for callers**: check a length limit before base64-decoding or HMAC-verifying unauthenticated input (lesson of RUSTSEC-2026-0227).
+
+## rstd-jsonschema の調査記録(2026-12-10) / Research log
+
+**日本語**: 出典と、取り入れた点・理由。外部のコードは写していない(読んだのは説明文と issue の本文だけで、試験は自前で書いた)。
+- 公式 JSON-Schema-Test-Suite(https://github.com/json-schema-org/JSON-Schema-Test-Suite、MIT): 合否の基準。新しい形式の `compatibility`(版の範囲)と `externalSchemas`(試験ごとの外部スキーマ)に合わせて `tests/official.rs` を書いた。外部スキーマを試験ごとに分けて登録するため `Validator::with_resources` を作った。
+- Bowtie(https://bowtie.report/ 、https://github.com/bowtie-json-schema/bowtie): 実装どうしの互換比較の場。Rust では jsonschema と boon が載っている。RStd はまだ Bowtie に載せていない(載せるには Bowtie 用の小さな実行ファイルが要る。今後の候補)。
+- JSON Schema の今後(https://json-schema.org/blog/posts/stable-json-schema 、IETF の draft-ietf-jsonschema-json-schema、2026-10 の -04): 次は年ごとの安定版(v1)で、IETF では標準化の途中。今は 2020-12 と Draft 7 を確実にし、v1 が確定したら追う。
+- 形式的な研究(https://arxiv.org/abs/2307.10034): `unevaluatedProperties` の解釈が実装ごとに割れやすい。公式試験(unevaluated 系を含む)全合格で解釈を合わせた。
+- Rust の jsonschema の最近の issue(https://github.com/Stranger6667/jsonschema/issues): #2046(`additionalProperties:false` が最初の1件しか報告しない)、#1923(`$ref` が `$dynamicAnchor` を動的に解決してしまう)、#1862(登録資源の相対 `$id` の基準 URI 違い)、#1858(`const`・`enum` 内の `$ref` をたどる)、#2069(共有 `$ref` と `unevaluatedProperties` で読み込みが指数的)。同じ誤りが無いことを `tests/pitfalls.rs` で確かめた。#2069 については、読み込みは線形だが評価は共有の深さに対して指数的になりうるので README に注意を書いた。
+
+**English**: Sources, what was adopted and why. No external code was copied (only descriptions and issue texts were read; the tests are our own).
+- Official JSON-Schema-Test-Suite (https://github.com/json-schema-org/JSON-Schema-Test-Suite, MIT): the pass/fail reference. `tests/official.rs` follows its new `compatibility` ranges and per-case `externalSchemas`; `Validator::with_resources` exists so external schemas can be registered per case.
+- Bowtie (https://bowtie.report/, https://github.com/bowtie-json-schema/bowtie): cross-implementation compliance reports; Rust entries are jsonschema and boon. RStd is not on Bowtie yet (it needs a small harness binary; a future candidate).
+- Where JSON Schema is heading (https://json-schema.org/blog/posts/stable-json-schema, IETF draft-ietf-jsonschema-json-schema, -04 of 2026-10): the next line is a yearly stable release (v1) and IETF standardisation is in progress. For now 2020-12 and Draft 7 are made solid; follow v1 once it is final.
+- Formal study (https://arxiv.org/abs/2307.10034): `unevaluatedProperties` is interpreted inconsistently across implementations; passing every official test (unevaluated included) pins our interpretation.
+- Recent issues in the Rust jsonschema crate (https://github.com/Stranger6667/jsonschema/issues): #2046 (`additionalProperties:false` reports only the first property), #1923 (`$ref` resolving a `$dynamicAnchor` dynamically), #1862 (wrong base URI for relative `$id` in a registered resource), #1858 (following `$ref` inside `const`/`enum`), #2069 (exponential compile with shared `$ref` + `unevaluatedProperties`). `tests/pitfalls.rs` checks we do not have these bugs. For #2069, loading is linear but evaluation can still be exponential in sharing depth; the README says so.
+
