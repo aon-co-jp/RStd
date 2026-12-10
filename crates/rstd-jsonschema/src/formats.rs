@@ -136,11 +136,11 @@ fn duration(s: &str) -> bool {
         if num != 0 {
             return None;
         }
-        // 順序どおり・重複なし
+        // 順序どおり・重複なし・途中の単位を飛ばさない(RFC 3339 附属書 A)
         let idx: Vec<usize> = out.iter().map(|c| order.find(*c).unwrap()).collect();
-        idx.windows(2).all(|w| w[0] < w[1]).then_some(out)
+        idx.windows(2).all(|w| w[0] + 1 == w[1]).then_some(out)
     }
-    let Some(du) = units(datep, "YMWD") else { return false };
+    let Some(du) = units(datep, "YMDW") else { return false };
     if du.contains(&'W') && du.len() > 1 {
         return false;
     }
@@ -155,7 +155,7 @@ fn duration(s: &str) -> bool {
 
 fn hostname(s: &str, idn: bool) -> bool {
     // 末尾の '.' は許さない(公式試験に合わせる)。全角などの区切りも '.' とみなす。
-    let s: String = s.chars().map(|c| if idn && matches!(c, '\u{3002}' | '\u{ff0e}' | '\u{ff61}') { '.' } else { c }).collect();
+    let s: String = if idn { idn_map(s) } else { s.to_string() };
     if s.is_empty() || s.len() > 253 {
         return false;
     }
@@ -169,7 +169,7 @@ fn hostname(s: &str, idn: bool) -> bool {
         if let Some(p) = lower.strip_prefix("xn--") {
             // A-label は punycode を復号して U-label の規則で確かめる。
             return match punycode_decode(p) {
-                Some(u) if !u.is_empty() && !u.is_ascii() && idn_label_ok(&u) => {
+                Some(u) if !u.is_empty() && !u.is_ascii() && idn_label_ok(&u) && punycode_encode(&u).as_deref() == Some(p) => {
                     ulabels.push(u);
                     true
                 }
@@ -179,7 +179,7 @@ fn hostname(s: &str, idn: bool) -> bool {
         if l.is_ascii() {
             return !(l.len() >= 4 && &l[2..4] == "--") && l.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-');
         }
-        if idn && idn_label_ok(l) {
+        if idn && idn_label_ok(l) && punycode_encode(l).is_some_and(|a| a.len() + 4 <= 63) {
             ulabels.push(l.to_string());
             return true;
         }
@@ -319,12 +319,13 @@ fn idn_label_ok(l: &str) -> bool {
         let prev = i.checked_sub(1).map(|j| cs[j]);
         let next = cs.get(i + 1).copied();
         let ok = match c as u32 {
-            0x0640 | 0x07FA | 0x302E | 0x302F | 0x3031..=0x3035 | 0x303B => false,
+            0x00A0..=0x00B6 | 0x00B8..=0x00BF | 0x00D7 | 0x00F7 | 0x0640 | 0x07FA | 0x302E | 0x302F | 0x3031..=0x3035 | 0x303B => false,
             0x00B7 => prev == Some('l') && next == Some('l'),
             0x0375 => next.is_some_and(|n| matches!(n as u32, 0x0370..=0x03FF | 0x1F00..=0x1FFF)),
             0x05F3 | 0x05F4 => prev.is_some_and(|p| ('\u{0590}'..='\u{05FF}').contains(&p)),
             0x30FB => cs.iter().any(|&x| x != '\u{30FB}' && han_kana(x)),
-            0x200C | 0x200D => prev.is_some_and(is_virama),
+            0x200D => prev.is_some_and(is_virama),
+            0x200C => prev.is_some_and(is_virama) || zwnj_joining(&cs, i),
             _ => !(c.is_whitespace() || c.is_control() || (c.is_ascii() && !(c.is_ascii_alphanumeric() || c == '-'))),
         };
         if !ok {
@@ -453,6 +454,9 @@ fn uri(s: &str, iri: bool, absolute: bool) -> bool {
             return false;
         }
         let host = auth.rsplit_once('@').map(|x| x.1).unwrap_or(auth);
+        if auth.rsplit_once('@').is_some_and(|(u, _)| u.contains(['[', ']'])) {
+            return false;
+        }
         if !host.starts_with('[') {
             if let Some((_, port)) = host.split_once(':') {
                 if !port.bytes().all(|b| b.is_ascii_digit()) {
@@ -610,4 +614,86 @@ fn ecma_syntax_ok(s: &str) -> bool {
         i += 1;
     }
     depth == 0 && !in_class
+}
+
+/// IDNA の対応付けの一部: 全角 ASCII を半角に、大文字を小文字に、全角などの区切りを '.' に。
+/// Part of the IDNA mapping: full-width ASCII to ASCII, lowercase, ideographic full stops to '.'.
+fn idn_map(s: &str) -> String {
+    s.chars()
+        .map(|c| match c as u32 {
+            0x3002 | 0xFF0E | 0xFF61 => '.',
+            0xFF01..=0xFF5E => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
+            _ => c,
+        })
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
+/// RFC 3492 の符号化(A-label の xn-- を除いた部分)。
+/// RFC 3492 encoding (the part of an A-label after xn--).
+fn punycode_encode(input: &str) -> Option<String> {
+    const BASE: u32 = 36;
+    let cps: Vec<u32> = input.chars().map(|c| c as u32).collect();
+    let mut out: String = input.chars().filter(|c| c.is_ascii()).collect();
+    let b = out.len() as u32;
+    let mut h = b;
+    if b > 0 {
+        out.push('-');
+    }
+    let (mut n, mut delta, mut bias) = (128u32, 0u32, 72u32);
+    let enc = |d: u32| (if d < 26 { b'a' + d as u8 } else { b'0' + (d - 26) as u8 }) as char;
+    while (h as usize) < cps.len() {
+        let m = *cps.iter().filter(|&&c| c >= n).min()?;
+        delta = delta.checked_add((m - n).checked_mul(h + 1)?)?;
+        n = m;
+        for &c in &cps {
+            if c < n {
+                delta = delta.checked_add(1)?;
+            }
+            if c == n {
+                let mut q = delta;
+                let mut k = BASE;
+                loop {
+                    let t = if k <= bias { 1 } else if k >= bias + 26 { 26 } else { k - bias };
+                    if q < t {
+                        break;
+                    }
+                    out.push(enc(t + (q - t) % (BASE - t)));
+                    q = (q - t) / (BASE - t);
+                    k += BASE;
+                }
+                out.push(enc(q));
+                let mut d = if h == b { delta / 700 } else { delta / 2 };
+                d += d / (h + 1);
+                let mut kk = 0;
+                while d > ((BASE - 1) * 26) / 2 {
+                    d /= BASE - 1;
+                    kk += BASE;
+                }
+                bias = kk + (BASE * d) / (d + 38);
+                delta = 0;
+                h += 1;
+            }
+        }
+        delta += 1;
+        n += 1;
+    }
+    Some(out)
+}
+
+/// ZWNJ の正規表現の規則(RFC 5892 附属書 A.1)。結合型は主なアラビア・シリア・ンコ・モンゴル文字で近似する。
+/// The ZWNJ regexp rule (RFC 5892 A.1), with joining types approximated for the main Arabic, Syriac, NKo and Mongolian letters.
+fn zwnj_joining(cs: &[char], i: usize) -> bool {
+    fn right_only(c: u32) -> bool {
+        matches!(c, 0x0622..=0x0625 | 0x0627 | 0x0629 | 0x062F..=0x0632 | 0x0648 | 0x0671..=0x0673 | 0x0675..=0x0677
+            | 0x0688..=0x0699 | 0x06C0 | 0x06C3..=0x06CB | 0x06CD | 0x06CF | 0x06D2..=0x06D3 | 0x06D5 | 0x06EE..=0x06EF
+            | 0x0710 | 0x0715..=0x0719 | 0x071E | 0x0728 | 0x072A | 0x072C | 0x072F)
+    }
+    fn joining(c: u32) -> bool {
+        matches!(c, 0x0620..=0x064A | 0x066E..=0x066F | 0x0671..=0x06D5 | 0x06EE..=0x06EF | 0x06FA..=0x06FC | 0x06FF
+            | 0x0710..=0x072F | 0x074D..=0x077F | 0x07CA..=0x07EA | 0x0860..=0x086A | 0x08A0..=0x08C9 | 0x1820..=0x1878 | 0xA840..=0xA872)
+    }
+    let before = cs[..i].iter().rev().find(|&&c| !is_mark(c)).map(|&c| c as u32);
+    let after = cs[i + 1..].iter().find(|&&c| !is_mark(c)).map(|&c| c as u32);
+    before.is_some_and(|c| joining(c) && !right_only(c)) && after.is_some_and(joining)
 }
