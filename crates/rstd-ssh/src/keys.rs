@@ -210,6 +210,15 @@ impl PrivateKey {
     /// Parse an unencrypted private key file: `-----BEGIN OPENSSH PRIVATE KEY-----`
     /// (ssh-ed25519 or ssh-rsa) or `-----BEGIN RSA PRIVATE KEY-----` (PKCS#1).
     pub fn from_openssh(text: &str) -> Result<Self> {
+        Self::from_openssh_with_passphrase(text, None)
+    }
+
+    /// Like [`PrivateKey::from_openssh`], but also decrypts `openssh-key-v1`
+    /// files protected with a passphrase (kdf `bcrypt`, cipher `aes256-ctr`
+    /// (the ssh-keygen default) or `aes128-ctr`). Encrypted PEM (PKCS#1 with
+    /// `Proc-Type`) and other ciphers return [`Error::Unsupported`]; a wrong
+    /// passphrase returns a protocol error.
+    pub fn from_openssh_with_passphrase(text: &str, passphrase: Option<&str>) -> Result<Self> {
         let pem = |label: &str| -> Option<Vec<u8>> {
             let begin = format!("-----BEGIN {label}-----");
             let end = format!("-----END {label}-----");
@@ -236,18 +245,40 @@ impl PrivateKey {
         }
         let mut r = Reader::new(&data[MAGIC.len()..]);
         let cipher = r.str()?;
-        let _kdf = r.str()?;
-        let _kdfopts = r.string()?;
-        if cipher != "none" {
-            return Err(Error::Unsupported("encrypted private keys (decrypt with ssh-keygen -p first)".into()));
-        }
+        let kdf = r.str()?;
+        let kdfopts = r.string()?;
         if r.u32()? != 1 {
             return Err(Error::Unsupported("multiple keys in one file".into()));
         }
         let _pub_blob = r.string()?;
-        let mut p = Reader::new(r.string()?);
+        let mut private = r.string()?.to_vec();
+        match (cipher, kdf) {
+            ("none", "none") => {}
+            ("aes256-ctr" | "aes128-ctr", "bcrypt") => {
+                let pass = passphrase.ok_or_else(|| Error::Unsupported("encrypted private key: a passphrase is required".into()))?;
+                let mut o = Reader::new(kdfopts);
+                let salt = o.string()?;
+                let rounds = o.u32()?;
+                if rounds == 0 || rounds > 1 << 16 {
+                    return proto("unreasonable bcrypt rounds in private key");
+                }
+                let klen = if cipher == "aes256-ctr" { 32 } else { 16 };
+                let mut km = vec![0u8; klen + 16];
+                rstd_crypto::bcrypt_pbkdf(pass.as_bytes(), salt, rounds, &mut km).ok_or_else(|| Error::Protocol("bad bcrypt parameters".into()))?;
+                let iv: [u8; 16] = km[klen..].try_into().unwrap();
+                if private.len() % 16 != 0 {
+                    return proto("encrypted private key is not a whole number of blocks");
+                }
+                rstd_crypto::AesCtr::new(&km[..klen], &iv).apply(&mut private);
+                for b in km.iter_mut() {
+                    *b = 0;
+                }
+            }
+            (c, k) => return Err(Error::Unsupported(format!("private key encryption {c} / kdf {k} (re-encrypt with ssh-keygen -p, which uses aes256-ctr)"))),
+        }
+        let mut p = Reader::new(&private);
         if p.u32()? != p.u32()? {
-            return proto("private key check bytes differ");
+            return proto(if cipher == "none" { "private key check bytes differ" } else { "wrong passphrase (private key check bytes differ)" });
         }
         let alg = p.str()?;
         if alg == RSA {

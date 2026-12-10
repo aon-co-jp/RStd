@@ -16,6 +16,8 @@ mod sha512;
 mod rsa;
 mod sha3;
 mod mlkem;
+mod bcrypt_pbkdf;
+pub use bcrypt_pbkdf::bcrypt_pbkdf;
 pub use sha3::{sha3_256, sha3_512, shake128, shake256, Keccak};
 pub use mlkem::{mlkem768_check_ek, mlkem768_decaps, mlkem768_encaps, mlkem768_encaps_with, mlkem768_keygen, mlkem768_keygen_from_seed, MLKEM768_CT_LEN, MLKEM768_DK_LEN, MLKEM768_EK_LEN};
 pub use rsa::{RsaHash, RsaPrivateKey, RsaPublicKey};
