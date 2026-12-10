@@ -1,0 +1,138 @@
+//! Interop tests against a real OpenSSH sshd.
+//! Start one with `scripts/wsl-sshd-test.sh <dir>` and set
+//! RSTD_SSH_TEST_DIR=<dir>; without it these tests are skipped.
+
+use std::sync::Arc;
+
+use rstd_ssh::client::{self, Config, KnownHostsHandler};
+use rstd_ssh::sftp::SftpSession;
+use rstd_ssh::{Error, KnownHosts, PrivateKey};
+
+struct Env {
+    dir: std::path::PathBuf,
+    port: u16,
+    user: String,
+}
+
+fn env() -> Option<Env> {
+    let dir = std::path::PathBuf::from(std::env::var_os("RSTD_SSH_TEST_DIR")?);
+    let rd = |f: &str| std::fs::read_to_string(dir.join(f)).unwrap().trim().to_string();
+    Some(Env { port: rd("port").parse().unwrap(), user: rd("user"), dir })
+}
+
+fn connect(e: &Env, known_hosts_file: &str) -> rstd_ssh::Result<client::Handle> {
+    let kh = KnownHosts::load(e.dir.join(known_hosts_file))?;
+    client::connect(Arc::new(Config::default()), ("127.0.0.1", e.port), KnownHostsHandler::new("127.0.0.1", e.port, kh))
+}
+
+fn login(e: &Env) -> client::Handle {
+    let mut h = connect(e, "known_hosts").expect("connect");
+    let key = PrivateKey::from_openssh(&std::fs::read_to_string(e.dir.join("id_ed25519")).unwrap()).unwrap();
+    assert!(h.authenticate_publickey(&e.user, &key).unwrap(), "publickey auth refused");
+    h
+}
+
+macro_rules! need_env {
+    () => {
+        match env() {
+            Some(e) => e,
+            None => {
+                eprintln!("RSTD_SSH_TEST_DIR not set; skipping OpenSSH interop test");
+                return;
+            }
+        }
+    };
+}
+
+#[test]
+fn exec_roundtrip() {
+    let e = need_env!();
+    let mut h = login(&e);
+    assert!(h.server_version().starts_with("SSH-2.0-OpenSSH"));
+    let mut ch = h.channel_open_session().unwrap();
+    let (out, err, status) = ch.exec_collect("echo hello-rstd; echo oops >&2; exit 3").unwrap();
+    assert_eq!(String::from_utf8_lossy(&out), "hello-rstd\n");
+    assert_eq!(String::from_utf8_lossy(&err), "oops\n");
+    assert_eq!(status, Some(3));
+    // a second channel on the same connection
+    let mut ch = h.channel_open_session().unwrap();
+    let (out, _, status) = ch.exec_collect("id -un").unwrap();
+    assert_eq!(String::from_utf8_lossy(&out).trim(), e.user);
+    assert_eq!(status, Some(0));
+    h.disconnect(11, "bye", "").unwrap();
+}
+
+#[test]
+fn large_output_and_input_use_windows() {
+    let e = need_env!();
+    let mut h = login(&e);
+    // 6 MB of output forces several WINDOW_ADJUSTs from us.
+    let mut ch = h.channel_open_session().unwrap();
+    let (out, _, status) = ch.exec_collect("head -c 6000000 /dev/zero").unwrap();
+    assert_eq!(status, Some(0));
+    assert_eq!(out.len(), 6_000_000);
+    assert!(out.iter().all(|&b| b == 0));
+    // 3 MB of input: we must wait for the server's window adjusts.
+    let mut ch = h.channel_open_session().unwrap();
+    ch.exec(true, "wc -c").unwrap();
+    let input = vec![b'x'; 3_000_000];
+    ch.data(&input).unwrap();
+    ch.eof().unwrap();
+    let mut out = Vec::new();
+    while let Some(m) = ch.wait().unwrap() {
+        if let rstd_ssh::ChannelMsg::Data { data } = m {
+            out.extend_from_slice(&data);
+        }
+    }
+    assert_eq!(String::from_utf8_lossy(&out).trim(), "3000000");
+}
+
+#[test]
+fn unknown_and_mismatched_host_keys_are_refused() {
+    let e = need_env!();
+    match connect(&e, "wrong_known_hosts") {
+        Err(Error::HostKeyMismatch { .. }) => {}
+        other => panic!("expected HostKeyMismatch, got {:?}", other.err()),
+    }
+    let empty = KnownHosts::parse("");
+    let r = client::connect(Arc::new(Config::default()), ("127.0.0.1", e.port), KnownHostsHandler::new("127.0.0.1", e.port, empty));
+    assert!(matches!(r, Err(Error::UnknownHostKey { .. })), "unknown host must be refused");
+}
+
+#[test]
+fn wrong_user_key_is_refused() {
+    let e = need_env!();
+    let mut h = connect(&e, "known_hosts").unwrap();
+    let mut seed = [0u8; 32];
+    rstd_ssh::crypto::os_random(&mut seed);
+    assert!(!h.authenticate_publickey(&e.user, &PrivateKey::from_seed(seed)).unwrap());
+    assert!(h.channel_open_session().is_err());
+}
+
+#[test]
+fn sftp_basic_operations() {
+    let e = need_env!();
+    let mut h = login(&e);
+    let ch = h.channel_open_session().unwrap();
+    let mut sftp = SftpSession::new(ch).unwrap();
+    assert_eq!(sftp.version, 3);
+    let dir = "rstd-sftp-test";
+    let _ = sftp.remove_file(&format!("{dir}/data.bin"));
+    let _ = sftp.remove_dir(dir);
+    sftp.create_dir(dir).unwrap();
+    let data: Vec<u8> = (0..200_000u32).map(|i| (i * 7 % 251) as u8).collect();
+    let path = format!("{dir}/data.bin");
+    sftp.write(&path, &data).unwrap();
+    assert_eq!(sftp.metadata(&path).unwrap().size, Some(200_000));
+    assert_eq!(sftp.read(&path).unwrap(), data);
+    let names: Vec<String> = sftp.read_dir(dir).unwrap().into_iter().map(|d| d.file_name).collect();
+    assert_eq!(names, ["data.bin"]);
+    assert!(sftp.metadata(dir).unwrap().is_dir());
+    match sftp.read("does-not-exist") {
+        Err(Error::Sftp { code: 2, .. }) => {}
+        other => panic!("expected NO_SUCH_FILE, got {other:?}"),
+    }
+    sftp.remove_file(&path).unwrap();
+    sftp.remove_dir(dir).unwrap();
+    sftp.close().unwrap();
+}
