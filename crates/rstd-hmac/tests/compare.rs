@@ -75,3 +75,12 @@ fn ct_output_eq_and_errors() {
     assert_eq!(hmac::digest::MacError.to_string(), hmac_ref::digest::MacError.to_string());
     assert_eq!(hmac::digest::InvalidLength.to_string(), hmac_ref::digest::InvalidLength.to_string());
 }
+
+#[test]
+fn hmac_013_style_imports_compile() {
+    // hmac 0.13 code imports both KeyInit and Mac; the call must not be ambiguous.
+    use hmac::KeyInit;
+    let a = Hmac::<Sha256>::new_from_slice(b"k").unwrap();
+    let b = <Hmac<Sha256> as KeyInit>::new_from_slice(b"k").unwrap();
+    assert!(a.finalize() == b.finalize());
+}

@@ -35,9 +35,9 @@ pub trait KeyInit: Sized {
     fn new_from_slice(key: &[u8]) -> Result<Self, InvalidLength>;
 }
 
-impl<D: Digest> KeyInit for Hmac<D> {
+impl<D: Digest> Hmac<D> {
     /// Any key length is accepted (keys longer than the block are hashed).
-    fn new_from_slice(key: &[u8]) -> Result<Self, InvalidLength> {
+    pub fn new_from_slice(key: &[u8]) -> Result<Self, InvalidLength> {
         let mut block = vec![0u8; D::BLOCK_SIZE];
         if key.len() > D::BLOCK_SIZE {
             let h = D::digest(key);
@@ -53,6 +53,12 @@ impl<D: Digest> KeyInit for Hmac<D> {
             *b = 0;
         }
         Ok(Hmac { inner_start: inner.clone(), inner, outer })
+    }
+}
+
+impl<D: Digest> KeyInit for Hmac<D> {
+    fn new_from_slice(key: &[u8]) -> Result<Self, InvalidLength> {
+        Hmac::new_from_slice(key)
     }
 }
 
