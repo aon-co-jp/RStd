@@ -1,0 +1,27 @@
+[package]
+name = "rstd-uuid"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+license = "MIT OR Apache-2.0"
+description = "uuid 1.x-compatible UUIDs (v4, v5, monotonic v7 per RFC 9562) on rstd-crypto (RStd)."
+
+[lib]
+name = "uuid"
+
+[features]
+# Accepted so `features = ["v4", "v7", ...]` keeps compiling; everything is always on.
+default = ["std"]
+std = []
+v4 = []
+v5 = []
+v7 = []
+fast-rng = []
+macro-diagnostics = []
+
+[dependencies]
+rstd-crypto = { path = "../rstd-crypto" }
+
+[dev-dependencies]
+# Used only by tests to compare output against the reference implementation.
+uuid_ref = { package = "uuid", version = "=1.29.3", features = ["v4", "v5", "v7"] }
