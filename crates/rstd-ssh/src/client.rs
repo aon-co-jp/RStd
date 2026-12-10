@@ -584,6 +584,27 @@ impl Handle {
         }
     }
 
+    /// Password authentication (RFC 4252 §8). The password only travels
+    /// inside the encrypted transport. A password-change request (60) counts
+    /// as a refusal. Prefer public keys where the server allows them.
+    pub fn authenticate_password(&mut self, user: &str, password: &str) -> Result<bool> {
+        let mut w = Writer::new();
+        w.byte(msg::USERAUTH_REQUEST).str(user).str("ssh-connection").str("password").bool(false).str(password);
+        self.send(&w.0)?;
+        loop {
+            let p = self.next()?;
+            match p[0] {
+                msg::USERAUTH_BANNER | msg::EXT_INFO => continue,
+                msg::USERAUTH_SUCCESS => {
+                    self.authenticated = true;
+                    return Ok(true);
+                }
+                msg::USERAUTH_FAILURE | 60 => return Ok(false),
+                m => return proto(format!("unexpected message {m} during authentication")),
+            }
+        }
+    }
+
     /// Open a `session` channel.
     pub fn channel_open_session(&mut self) -> Result<Channel<'_>> {
         if !self.authenticated {
