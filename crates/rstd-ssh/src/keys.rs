@@ -115,6 +115,46 @@ impl PrivateKey {
         PrivateKey { kind: Kind::Ed25519 { seed, public: PublicKey::from_bytes(ed25519_public(&seed)) } }
     }
 
+    /// A new random Ed25519 key from the OS random number generator.
+    pub fn generate_ed25519() -> Self {
+        let mut seed = [0u8; 32];
+        rstd_crypto::os_random(&mut seed);
+        Self::from_seed(seed)
+    }
+
+    /// Write an unencrypted `openssh-key-v1` private key file (what
+    /// `ssh-keygen -N ""` writes). Ed25519 only; RSA keys return an error.
+    pub fn to_openssh(&self, comment: &str) -> Result<String> {
+        let Kind::Ed25519 { seed, public } = &self.kind else {
+            return Err(Error::Unsupported("writing RSA private keys".into()));
+        };
+        let mut check = [0u8; 4];
+        rstd_crypto::os_random(&mut check);
+        let mut sk = Vec::with_capacity(64);
+        sk.extend_from_slice(seed);
+        sk.extend_from_slice(&public.key);
+        let mut p = Writer::new();
+        p.raw(&check).raw(&check).str(ED25519).string(&public.key).string(&sk).str(comment);
+        let mut pad = 1u8;
+        while p.0.len() % 8 != 0 {
+            p.byte(pad);
+            pad += 1;
+        }
+        let mut w = Writer::new();
+        w.raw(b"openssh-key-v1\0").str("none").str("none").string(b"").u32(1).string(&public.to_blob()).string(&p.0);
+        for b in sk.iter_mut() {
+            *b = 0;
+        }
+        let b64 = b64_encode(&w.0);
+        let mut out = String::from("-----BEGIN OPENSSH PRIVATE KEY-----\n");
+        for chunk in b64.as_bytes().chunks(70) {
+            out.push_str(std::str::from_utf8(chunk).unwrap_or_default());
+            out.push('\n');
+        }
+        out.push_str("-----END OPENSSH PRIVATE KEY-----\n");
+        Ok(out)
+    }
+
     /// The Ed25519 public key. Panics for RSA keys; use [`PrivateKey::public_blob`].
     pub fn public_key(&self) -> &PublicKey {
         match &self.kind {
