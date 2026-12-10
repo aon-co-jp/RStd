@@ -171,3 +171,5 @@
 ### rstd-jsonschema 追記 / addendum (2026-12-11)
 - 追記(ja): Bidi は RFC 5893 の規則を仕様書から実装(文字の分類は主要な範囲での近似)。Bowtie の試験枠組みは Bowtie の公開されている命令の形(start・dialect・run・stop、1行 JSON)に合わせた例 `examples/bowtie.rs`。Bowtie のコンテナには未登録。
 - Addendum (en): Bidi follows RFC 5893 from the RFC text (character classes approximated by major ranges). The Bowtie harness `examples/bowtie.rs` follows Bowtie's documented line protocol (start/dialect/run/stop); not yet registered as a Bowtie container.
+- 巨大数(ja): RJSON に任意精度の列挙子を足す案は、`LightValue` が `#[non_exhaustive]` でなく利用側の網羅的な match を壊すので不採用。代わりに rstd-jsonschema の `bignum` が JSON の原文から数値の文字列を JSON Pointer ごとに拾い(`raw_numbers`)、10 進(符号・桁・指数)で比べる。原文が無い時は f64 の最短表記から作る。公式 optional の bignum を含め全合格。
+- Big numbers (en): adding an arbitrary-precision variant to RJSON was rejected because `LightValue` is not `#[non_exhaustive]` and downstream exhaustive matches would break. Instead rstd-jsonschema's `bignum` collects each number's original text by JSON Pointer (`raw_numbers`) and compares in decimal (sign, digits, exponent), falling back to f64's shortest form. The official optional bignum tests now all pass.

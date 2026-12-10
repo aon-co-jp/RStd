@@ -24,6 +24,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod bignum;
 pub mod formats;
 pub mod regex;
 
@@ -110,6 +111,8 @@ pub struct Validator {
     no_validation: bool,
     /// `format` を検査する(既定は注釈のみ)
     assert_formats: bool,
+    /// スキーマ内の数値の原文(番地 → 文字列)。f64 を超える数の比較に使う。
+    raw: HashMap<usize, String>,
 }
 
 /// 1 回で検証して真偽だけ返す。 / One-shot boolean check.
@@ -459,6 +462,8 @@ struct Ctx<'v> {
     fast: bool,
     scope: Vec<&'v str>,
     drafts: Vec<Draft>,
+    /// インスタンスの数値の原文(JSON Pointer → 文字列)
+    iraw: Option<std::rc::Rc<HashMap<String, String>>>,
 }
 
 impl Validator {
@@ -493,6 +498,7 @@ impl Validator {
             node_draft: HashMap::new(),
             no_validation: false,
             assert_formats: false,
+            raw: HashMap::new(),
         };
         let mut ix = Indexer {
             node_draft: HashMap::new(),
@@ -630,21 +636,114 @@ impl Validator {
     }
 
     pub fn is_valid(&self, instance: &LightValue) -> bool {
-        let mut cx = Ctx { errs: Vec::new(), hard: false, fast: true, scope: Vec::new(), drafts: Vec::new() };
+        let mut cx = Ctx { errs: Vec::new(), hard: false, fast: true, scope: Vec::new(), drafts: Vec::new(), iraw: None };
         self.check(&self.docs[0], instance, &mut String::new(), "", 0, &mut cx);
         cx.errs.is_empty()
     }
 
+    /// スキーマの JSON 原文から数値の原文を拾い、f64 を超える数を 10 進で比べられるようにする。
+    /// Keep the schema's original number texts so numbers beyond f64 compare exactly in decimal.
+    pub fn with_raw_numbers(self, schema_text: &str) -> Self {
+        match bignum::raw_numbers(schema_text) {
+            Some(m) => self.with_raw_number_map(&m),
+            None => self,
+        }
+    }
+
+    /// 数値の原文の表(JSON Pointer → 文字列、`bignum::raw_numbers` の結果)を直接渡す。
+    /// Pass a number-text map (JSON Pointer → text, as from `bignum::raw_numbers`).
+    pub fn with_raw_number_map(mut self, m: &HashMap<String, String>) -> Self {
+        for (ptr, raw) in m {
+            if let Some(n) = walk_pointer(&self.docs[0], ptr) {
+                self.raw.insert(addr(n), raw.clone());
+            }
+        }
+        self
+    }
+
+    /// 解析済みのインスタンスを、数値の原文の表とともに検証する。
+    /// Validate a parsed instance together with its number-text map.
+    pub fn validate_with_raw(&self, inst: &LightValue, raw: HashMap<String, String>) -> Result<(), Vec<ValidationError>> {
+        let mut cx = Ctx { errs: Vec::new(), hard: false, fast: false, scope: Vec::new(), drafts: Vec::new(), iraw: Some(std::rc::Rc::new(raw)) };
+        self.check(&self.docs[0], inst, &mut String::new(), "", 0, &mut cx);
+        if cx.errs.is_empty() { Ok(()) } else { Err(cx.errs) }
+    }
+
+    /// JSON 文字列からスキーマを読む(数値の原文も保つ)。 / Load a schema from JSON text, keeping number texts.
+    pub fn from_json_str(schema_text: &str) -> Result<Validator, SchemaError> {
+        let v = parse_light(schema_text).map_err(|e| SchemaError { schema_path: String::new(), message: format!("invalid JSON: {e}") })?;
+        Ok(Validator::new(&v)?.with_raw_numbers(schema_text))
+    }
+
+    /// JSON 文字列のインスタンスを検証する(f64 を超える数も正確に比べる)。壊れた JSON はエラー1件。
+    /// Validate JSON text, comparing big numbers exactly. Malformed JSON gives one error.
+    pub fn validate_json_str(&self, text: &str) -> Result<(), Vec<ValidationError>> {
+        let bad = |m: String| vec![ValidationError { instance_path: String::new(), schema_path: String::new(), message: m }];
+        let inst = parse_light(text).map_err(|e| bad(format!("invalid JSON: {e}")))?;
+        let raw = bignum::raw_numbers(text).ok_or_else(|| bad("invalid JSON".into()))?;
+        self.validate_with_raw(&inst, raw)
+    }
+
+    /// `validate_json_str` の成否だけ。 / Pass/fail of `validate_json_str`.
+    pub fn is_valid_json_str(&self, text: &str) -> bool {
+        self.validate_json_str(text).is_ok()
+    }
+
+    fn big(&self, cx: &Ctx) -> bool {
+        !self.raw.is_empty() || cx.iraw.is_some()
+    }
+
+    /// 数値を 10 進で得る(スキーマの原文、インスタンスの原文、f64 の順)。
+    fn dec(&self, v: &LightValue, ip: Option<&str>, cx: &Ctx) -> Option<bignum::Dec> {
+        if let Some(r) = self.raw.get(&addr(v)) {
+            return bignum::Dec::parse(r);
+        }
+        if let (Some(p), Some(m)) = (ip, cx.iraw.as_ref()) {
+            if let Some(r) = m.get(p) {
+                return bignum::Dec::parse(r);
+            }
+        }
+        bignum::Dec::from_f64(v.as_f64()?)
+    }
+
+    /// 原文を考えた等価判定。 / Equality that honours original number texts.
+    fn deq(&self, a: &LightValue, ap: Option<&str>, b: &LightValue, bp: Option<&str>, cx: &Ctx) -> bool {
+        if !self.big(cx) {
+            return json_eq(a, b);
+        }
+        let sub = |p: Option<&str>, k: &str| p.map(|p| format!("{p}/{}", k.replace('~', "~0").replace('/', "~1")));
+        match (a, b) {
+            (LightValue::Number(_), LightValue::Number(_)) => match (self.dec(a, ap, cx), self.dec(b, bp, cx)) {
+                (Some(x), Some(y)) => x == y,
+                _ => json_eq(a, b),
+            },
+            (LightValue::Array(x), LightValue::Array(y)) => {
+                x.len() == y.len()
+                    && x.iter().zip(y).enumerate().all(|(i, (p, q))| {
+                        let k = i.to_string();
+                        self.deq(p, sub(ap, &k).as_deref(), q, sub(bp, &k).as_deref(), cx)
+                    })
+            }
+            (LightValue::Object(x), LightValue::Object(y)) => {
+                x.len() == y.len()
+                    && x.iter().all(|(k, p)| {
+                        y.iter().find(|(k2, _)| k2 == k).is_some_and(|(_, q)| self.deq(p, sub(ap, k).as_deref(), q, sub(bp, k).as_deref(), cx))
+                    })
+            }
+            _ => json_eq(a, b),
+        }
+    }
+
     /// すべてのエラーを集める。 / Collect every error.
     pub fn validate(&self, instance: &LightValue) -> Result<(), Vec<ValidationError>> {
-        let mut cx = Ctx { errs: Vec::new(), hard: false, fast: false, scope: Vec::new(), drafts: Vec::new() };
+        let mut cx = Ctx { errs: Vec::new(), hard: false, fast: false, scope: Vec::new(), drafts: Vec::new(), iraw: None };
         self.check(&self.docs[0], instance, &mut String::new(), "", 0, &mut cx);
         if cx.errs.is_empty() { Ok(()) } else { Err(cx.errs) }
     }
 
     /// 下位スキーマを試す(エラーは捨て、成否と注釈を返す)。
     fn try_sub<'v>(&'v self, s: &'v LightValue, inst: &LightValue, ip: &str, sp: &str, depth: usize, cx: &mut Ctx<'v>) -> (bool, Ann) {
-        let mut sub = Ctx { errs: Vec::new(), hard: false, fast: true, scope: std::mem::take(&mut cx.scope), drafts: std::mem::take(&mut cx.drafts) };
+        let mut sub = Ctx { errs: Vec::new(), hard: false, fast: true, scope: std::mem::take(&mut cx.scope), drafts: std::mem::take(&mut cx.drafts), iraw: cx.iraw.clone() };
         let ann = self.check(s, inst, &mut ip.to_string(), sp, depth, &mut sub);
         cx.scope = sub.scope;
         cx.drafts = sub.drafts;
@@ -774,12 +873,12 @@ impl Validator {
             }
         }
         if let Some(LightValue::Array(e)) = get("enum").filter(|_| val) {
-            if !e.iter().any(|x| json_eq(x, inst)) {
+            if !e.iter().any(|x| self.deq(x, None, inst, Some(ip.as_str()), cx)) {
                 fail!("enum", "value is not one of the enum values");
             }
         }
         if let Some(c) = get("const").filter(|_| val) {
-            if !json_eq(c, inst) {
+            if !self.deq(c, None, inst, Some(ip.as_str()), cx) {
                 fail!("const", "value does not equal const {}", c.to_json());
             }
         }
@@ -841,6 +940,39 @@ impl Validator {
             }
         }
         match inst {
+            LightValue::Number(_) if val && self.big(cx) => {
+                let xd = self.dec(inst, Some(ip.as_str()), cx);
+                let cmp = |k: &str| -> Option<(std::cmp::Ordering, String)> {
+                    let b = get(k)?;
+                    b.as_f64()?;
+                    let bd = self.dec(b, None, cx)?;
+                    Some((xd.as_ref()?.cmp(&bd), b.to_json()))
+                };
+                use std::cmp::Ordering::*;
+                let (lo, hi, xlo, xhi) = (cmp("minimum"), cmp("maximum"), cmp("exclusiveMinimum"), cmp("exclusiveMaximum"));
+                if let Some((o, m)) = lo {
+                    if o == Less { fail!("minimum", "value is less than minimum {m}"); }
+                }
+                if let Some((o, m)) = hi {
+                    if o == Greater { fail!("maximum", "value is greater than maximum {m}"); }
+                }
+                if let Some((o, m)) = xlo {
+                    if o != Greater { fail!("exclusiveMinimum", "value is not greater than {m}"); }
+                }
+                if let Some((o, m)) = xhi {
+                    if o != Less { fail!("exclusiveMaximum", "value is not less than {m}"); }
+                }
+                if let Some(mv) = get("multipleOf").filter(|m| m.as_f64().is_some_and(|m| m > 0.0)) {
+                    let exact = match (xd.as_ref(), self.dec(mv, None, cx)) {
+                        (Some(x), Some(m)) => x.divisible_by(&m),
+                        _ => None,
+                    };
+                    let ok = exact.unwrap_or_else(|| multiple_of(inst.as_f64().unwrap_or(0.0), mv.as_f64().unwrap_or(1.0)));
+                    if !ok {
+                        fail!("multipleOf", "value is not a multiple of {}", mv.to_json());
+                    }
+                }
+            }
             LightValue::Number(x) if val => {
                 let x = *x;
                 let num = |k: &str| get(k).and_then(|v| v.as_f64());
@@ -911,7 +1043,9 @@ impl Validator {
                     if n > m { fail!("maxItems", "array has more than {m} items"); }
                 }
                 if get("uniqueItems").filter(|_| val).and_then(|v| v.as_bool()) == Some(true) {
-                    let dup = (0..arr.len()).any(|i| (i + 1..arr.len()).any(|j| json_eq(&arr[i], &arr[j])));
+                    let dup = (0..arr.len()).any(|i| {
+                        (i + 1..arr.len()).any(|j| self.deq(&arr[i], Some(&format!("{ip}/{i}")), &arr[j], Some(&format!("{ip}/{j}")), cx))
+                    });
                     if dup { fail!("uniqueItems", "array items are not unique"); }
                 }
                 let (tuple, tuple_kw, rest, rest_kw) = if tuple_items {
