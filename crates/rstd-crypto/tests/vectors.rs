@@ -1,4 +1,4 @@
-use cookie::crypto::*;
+use rstd_crypto::*;
 
 fn hex(s: &str) -> Vec<u8> {
     let s: String = s.chars().filter(|c| c.is_ascii_hexdigit()).collect();

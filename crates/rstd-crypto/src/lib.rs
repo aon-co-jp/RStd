@@ -1,10 +1,19 @@
-//! Dependency-free primitives: SHA-256, HMAC-SHA256, ChaCha20, Poly1305,
-//! ChaCha20-Poly1305 AEAD (RFC 8439), base64 and OS randomness.
+//! Dependency-free primitives (RStd): SHA-256/512, HMAC-SHA256/512, HKDF,
+//! ChaCha20, Poly1305, ChaCha20-Poly1305 AEAD (RFC 8439),
+//! chacha20-poly1305@openssh.com, X25519 (RFC 7748), Ed25519 (RFC 8032),
+//! base64 and OS randomness. NOT externally audited.
 //!
 //! All primitives are checked against published test vectors
-//! (FIPS 180 / RFC 4231 / RFC 8439) in `tests/crypto.rs`.
+//! (FIPS 180 / RFC 4231 / RFC 5869 / RFC 7748 / RFC 8032 / RFC 8439) in `tests/`.
 //! No table lookups indexed by secret data are used (ChaCha20 and Poly1305
 //! are add-rotate-xor / multiply based), and tag comparison is constant time.
+
+mod curve25519;
+mod openssh_chacha;
+mod sha512;
+pub use curve25519::{ed25519_public, ed25519_sign, ed25519_verify, x25519, x25519_public, x25519_shared, X25519_BASEPOINT};
+pub use openssh_chacha::OpenSshChaCha;
+pub use sha512::{HmacSha512, Sha512};
 
 // ---------------------------------------------------------------- SHA-256
 
@@ -533,6 +542,6 @@ pub fn os_random(buf: &mut [u8]) {
     #[cfg(not(any(windows, unix)))]
     {
         let _ = buf;
-        compile_error!("rstd-cookie: no OS randomness source for this target");
+        compile_error!("rstd-crypto: no OS randomness source for this target");
     }
 }
