@@ -90,7 +90,12 @@ fn rstd_client_against_rstd_server() {
             // Escaping the root is refused.
             assert!(s.read("/../outside.txt").is_err());
             assert!(s.read("../../etc/passwd").is_err());
-            s.remove_file(&format!("{name}/big.bin")).unwrap();
+            s.rename(&format!("{name}/big.bin"), &format!("{name}/b2.bin")).unwrap();
+            s.set_metadata(&format!("{name}/b2.bin"), Some(10), None, Some(1_700_000_000)).unwrap();
+            let m = std::fs::metadata(root.join(name.trim_start_matches('/')).join("b2.bin")).unwrap();
+            assert_eq!(m.len(), 10);
+            assert_eq!(m.modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(), 1_700_000_000);
+            s.remove_file(&format!("{name}/b2.bin")).unwrap();
             s.remove_dir(&name).unwrap();
             s.close().unwrap();
             h.disconnect(11, "bye", "").unwrap();
