@@ -1,6 +1,7 @@
 //! Dependency-free primitives (RStd): SHA-256/512, HMAC-SHA256/512, HKDF,
 //! ChaCha20, Poly1305, ChaCha20-Poly1305 AEAD (RFC 8439),
 //! chacha20-poly1305@openssh.com, X25519 (RFC 7748), Ed25519 (RFC 8032),
+//! constant-time AES-128/256 and AES-CTR (FIPS 197 / SP 800-38A),
 //! base64 and OS randomness. NOT externally audited.
 //!
 //! All primitives are checked against published test vectors
@@ -8,10 +9,12 @@
 //! No table lookups indexed by secret data are used (ChaCha20 and Poly1305
 //! are add-rotate-xor / multiply based), and tag comparison is constant time.
 
+mod aes;
 mod curve25519;
 mod openssh_chacha;
 mod sha512;
 pub use curve25519::{ed25519_public, ed25519_sign, ed25519_verify, x25519, x25519_public, x25519_shared, X25519_BASEPOINT};
+pub use aes::{Aes, AesCtr};
 pub use openssh_chacha::OpenSshChaCha;
 pub use sha512::{HmacSha512, Sha512};
 
