@@ -135,3 +135,8 @@
 - Formal study (https://arxiv.org/abs/2307.10034): `unevaluatedProperties` is interpreted inconsistently across implementations; passing every official test (unevaluated included) pins our interpretation.
 - Recent issues in the Rust jsonschema crate (https://github.com/Stranger6667/jsonschema/issues): #2046 (`additionalProperties:false` reports only the first property), #1923 (`$ref` resolving a `$dynamicAnchor` dynamically), #1862 (wrong base URI for relative `$id` in a registered resource), #1858 (following `$ref` inside `const`/`enum`), #2069 (exponential compile with shared `$ref` + `unevaluatedProperties`). `tests/pitfalls.rs` checks we do not have these bugs. For #2069, loading is linear but evaluation can still be exponential in sharing depth; the README says so.
 
+## rstd-jsonschema format 検査の調査(2026-12-10) / Format research
+
+**日本語**: 出典: https://github.com/Stranger6667/jsonschema/issues/1829 (date-time に ASCII 以外の数字を通す誤り → 採用: ASCII 数字だけ受理)、/issues/1715 (正規表現の判定不能が `not` で反転し不正な値を通す → 採用: 判定不能は外へ伝えて失敗)、/issues/1496 (format-assertion 語彙 → 採用: 語彙があれば検査を有効化)、https://github.com/json-schema-org/json-schema-spec/pull/1644 (time の閏秒 → 不採用: 公式試験に合わせ UTC 23:59:60 だけ許す)。IBM DataPower の日付範囲の誤り(https://www.ibm.com/support/pages/node/6556240)から、月ごとの日数と閏年を確かめる。コードは写していない。
+**English**: Sources: Stranger6667/jsonschema #1829 (non-ASCII digits accepted in date-time; adopted ASCII-only), #1715 (regex errors flipped by `not`; adopted: undecidable propagates as failure), #1496 (format-assertion vocabulary; adopted), json-schema-spec PR #1644 (leap seconds in time; not adopted, we follow the suite and allow only UTC 23:59:60), IBM DataPower day-range bug (we check days per month and leap years). No code copied.
+
