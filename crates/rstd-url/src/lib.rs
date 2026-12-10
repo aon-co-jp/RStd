@@ -2,7 +2,6 @@
 //! parts of the `url` crate. No function here recurses, so deeply nested
 //! input (for example `blob:blob:blob:...`) cannot overflow the stack.
 
-use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::fmt;
 use std::hash;
@@ -646,22 +645,21 @@ impl Url {
     }
 
     pub fn origin(&self) -> Origin {
-        // Iterative: each blob: layer is unwrapped in a loop, never by recursion.
-        let mut cur: Cow<'_, Url> = Cow::Borrowed(self);
-        loop {
-            match cur.scheme() {
-                "blob" => match Url::parse(cur.path()) {
-                    Ok(inner) => cur = Cow::Owned(inner),
-                    Err(_) => return Origin::new_opaque(),
-                },
-                "ftp" | "http" | "https" | "ws" | "wss" => {
-                    return match (cur.host.clone(), cur.port_or_known_default()) {
-                        (Some(h), Some(p)) => Origin::Tuple(cur.scheme.clone(), h, p),
-                        _ => Origin::new_opaque(),
-                    }
-                }
-                _ => return Origin::new_opaque(),
-            }
+        // URL Standard "origin": a blob: URL takes the origin of its inner
+        // URL only when that URL is http(s) (file is opaque anyway); anything
+        // else, including another blob:, is opaque. One level, no recursion
+        // (RUSTSEC-2026-0592; same behaviour as url 2.5.9).
+        let tuple = |u: &Url| match (u.host.clone(), u.port_or_known_default()) {
+            (Some(h), Some(p)) => Origin::Tuple(u.scheme.clone(), h, p),
+            _ => Origin::new_opaque(),
+        };
+        match self.scheme() {
+            "blob" => match Url::parse(self.path()) {
+                Ok(inner) if matches!(inner.scheme(), "http" | "https") => tuple(&inner),
+                _ => Origin::new_opaque(),
+            },
+            "ftp" | "http" | "https" | "ws" | "wss" => tuple(self),
+            _ => Origin::new_opaque(),
         }
     }
 

@@ -65,6 +65,10 @@ const ABSOLUTE: &[&str] = &[
     "git+ssh://git@github.com/a/b.git",
     "postgres://u:p@[::1]:5432/db",
     "blob:https://example.com/uuid",
+    "blob:ws://example.com/x",
+    "blob:blob:https://example.com/x",
+    "blob:file:///tmp/x",
+    "blob:ftp://h/x",
     "http://h:65535/",
     "about:blank",
     "http://h/%zz/%41",
@@ -294,7 +298,7 @@ fn nested_blob_origin_does_not_overflow() {
         .unwrap()
         .join()
         .unwrap();
-    assert_eq!(origin, "https://example.com");
+    assert_eq!(origin, "null"); // nested blob: is opaque per the URL Standard and url 2.5.9
 }
 
 #[test]
