@@ -16,7 +16,7 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::Duration;
 
-use rstd_crypto::{os_random, x25519_public, x25519_shared, AesCtr, OpenSshChaCha, Sha256};
+use rstd_crypto::{mlkem768_decaps, mlkem768_keygen, MLKEM768_CT_LEN, os_random, x25519_public, x25519_shared, AesCtr, OpenSshChaCha, Sha256};
 
 use crate::keys::{PrivateKey, PublicKey, ED25519};
 use crate::known_hosts::KnownHosts;
@@ -54,7 +54,10 @@ pub(crate) mod msg {
     pub const CHANNEL_FAILURE: u8 = 100;
 }
 
-const KEX_ALGS: &[&str] = &["curve25519-sha256", "curve25519-sha256@libssh.org"];
+/// Supported key exchanges, in default preference order. The hybrid
+/// post-quantum one (OpenSSH 10.0's default) comes first.
+pub const KEX_ALGS: &[&str] = &["mlkem768x25519-sha256", "curve25519-sha256", "curve25519-sha256@libssh.org"];
+const MLKEM_KEX: &str = "mlkem768x25519-sha256";
 const KEX_STRICT_C: &str = "kex-strict-c-v00@openssh.com";
 const KEX_STRICT_S: &str = "kex-strict-s-v00@openssh.com";
 /// Supported ciphers, in default preference order.
@@ -84,6 +87,8 @@ pub struct Config {
     pub ciphers: Vec<String>,
     /// MACs to offer, in preference order (subset of [`MACS`]).
     pub macs: Vec<String>,
+    /// Key exchanges to offer, in preference order (subset of [`KEX_ALGS`]).
+    pub kex: Vec<String>,
 }
 
 impl Default for Config {
@@ -95,6 +100,7 @@ impl Default for Config {
             rekey_limit: 1 << 30,
             ciphers: CIPHERS.iter().map(|s| s.to_string()).collect(),
             macs: MACS.iter().map(|s| s.to_string()).collect(),
+            kex: KEX_ALGS.iter().map(|s| s.to_string()).collect(),
         }
     }
 }
@@ -139,6 +145,7 @@ pub struct Handle {
     rekeys: u32,
     ciphers: Vec<String>,
     macs: Vec<String>,
+    kex: Vec<String>,
     /// Packets that arrived while we waited for the server's KEXINIT.
     inbox: VecDeque<Vec<u8>>,
 }
@@ -183,18 +190,23 @@ pub fn connect<A: ToSocketAddrs, H: Handler>(config: Arc<Config>, addrs: A, mut 
             return Err(Error::Unsupported(format!("cipher {c}")));
         }
     }
+    for k in &config.kex {
+        if !KEX_ALGS.contains(&k.as_str()) {
+            return Err(Error::Unsupported(format!("kex {k}")));
+        }
+    }
     for m in &config.macs {
         if !MACS.contains(&m.as_str()) {
             return Err(Error::Unsupported(format!("mac {m}")));
         }
     }
-    let i_c = our_kexinit(true, &config.ciphers, &config.macs);
+    let i_c = our_kexinit(true, &config.kex, &config.ciphers, &config.macs);
     t.send(&i_c)?;
     let i_s = t.recv()?;
     if i_s.first() != Some(&msg::KEXINIT) {
         return proto("first server packet is not KEXINIT");
     }
-    let neg = read_server_kexinit(&mut t, &i_s, &config.ciphers, &config.macs)?;
+    let neg = read_server_kexinit(&mut t, &i_s, &config.kex, &config.ciphers, &config.macs)?;
     let strict = neg.strict;
     let mut check = |k: &PublicKey| handler.check_server_key(k);
     let (session_id, server_key) = run_kex(&mut t, &config.client_id, &server_version, &i_c, &i_s, &neg, !strict, strict, None, &mut check)?;
@@ -213,6 +225,7 @@ pub fn connect<A: ToSocketAddrs, H: Handler>(config: Arc<Config>, addrs: A, mut 
         inbox: VecDeque::new(),
         ciphers: config.ciphers.clone(),
         macs: config.macs.clone(),
+        kex: config.kex.clone(),
     };
     let mut w = Writer::new();
     w.byte(msg::SERVICE_REQUEST).str("ssh-userauth");
@@ -228,10 +241,10 @@ pub fn connect<A: ToSocketAddrs, H: Handler>(config: Arc<Config>, addrs: A, mut 
     Ok(h)
 }
 
-fn our_kexinit(initial: bool, ciphers: &[String], macs: &[String]) -> Vec<u8> {
+fn our_kexinit(initial: bool, kex: &[String], ciphers: &[String], macs: &[String]) -> Vec<u8> {
     let mut cookie = [0u8; 16];
     os_random(&mut cookie);
-    let mut kex_list: Vec<&str> = KEX_ALGS.to_vec();
+    let mut kex_list: Vec<&str> = kex.iter().map(String::as_str).collect();
     if initial {
         kex_list.push(KEX_STRICT_C);
     }
@@ -248,6 +261,7 @@ fn our_kexinit(initial: bool, ciphers: &[String], macs: &[String]) -> Vec<u8> {
 /// Algorithms agreed in one KEXINIT exchange.
 struct Negotiated {
     strict: bool,
+    kex: String,
     enc_cs: String,
     enc_sc: String,
     mac_cs: String,
@@ -257,7 +271,8 @@ struct Negotiated {
 /// Check the server's KEXINIT and pick algorithms (RFC 4253 §7.1: the
 /// client's first choice that the server also lists). A wrongly guessed
 /// first kex packet is read and dropped.
-fn read_server_kexinit(t: &mut Transport, i_s: &[u8], ciphers: &[String], macs: &[String]) -> Result<Negotiated> {
+fn read_server_kexinit(t: &mut Transport, i_s: &[u8], kex: &[String], ciphers: &[String], macs: &[String]) -> Result<Negotiated> {
+    let kex: Vec<&str> = kex.iter().map(String::as_str).collect();
     let ciphers: Vec<&str> = ciphers.iter().map(String::as_str).collect();
     let macs: Vec<&str> = macs.iter().map(String::as_str).collect();
     let mut r = Reader::new(&i_s[1..]);
@@ -272,7 +287,7 @@ fn read_server_kexinit(t: &mut Transport, i_s: &[u8], ciphers: &[String], macs: 
     let s_cmp_sc = r.str()?;
     let _ = (r.str()?, r.str()?);
     let first_follows = r.bool()?;
-    choose("kex", KEX_ALGS, s_kex)?;
+    let kex_alg = choose("kex", &kex, s_kex)?;
     choose("host key", &[ED25519], s_hostkey)?;
     let enc_cs = choose("cipher (client to server)", &ciphers, s_enc_cs)?;
     let enc_sc = choose("cipher (server to client)", &ciphers, s_enc_sc)?;
@@ -280,11 +295,11 @@ fn read_server_kexinit(t: &mut Transport, i_s: &[u8], ciphers: &[String], macs: 
     let mac_sc = choose("mac (server to client)", &macs, s_mac_sc)?;
     choose("compression", &["none"], s_cmp_cs)?;
     choose("compression", &["none"], s_cmp_sc)?;
-    if first_follows && !s_kex.starts_with(KEX_ALGS[0]) {
+    if first_follows && s_kex.split(',').next() != kex.first().copied() {
         t.recv()?;
     }
     let strict = s_kex.split(',').any(|a| a == KEX_STRICT_S);
-    Ok(Negotiated { strict, enc_cs, enc_sc, mac_cs, mac_sc })
+    Ok(Negotiated { strict, kex: kex_alg, enc_cs, enc_sc, mac_cs, mac_sc })
 }
 
 fn make_cipher(enc: &str, mac: &str, iv: &[u8; 64], key: &[u8; 64], mac_key: &[u8; 64]) -> Cipher {
@@ -319,8 +334,19 @@ fn run_kex(
     let mut e = [0u8; 32];
     os_random(&mut e);
     let q_c = x25519_public(&e);
+    // mlkem768x25519-sha256 (draft-ietf-sshm-mlkem-hybrid-kex): C_INIT is the
+    // ML-KEM-768 encapsulation key followed by the X25519 key.
+    let hybrid = neg.kex == MLKEM_KEX;
+    let (c_init, dk) = if hybrid {
+        let (ek, dk) = mlkem768_keygen();
+        let mut c = ek;
+        c.extend_from_slice(&q_c);
+        (c, Some(dk))
+    } else {
+        (q_c.to_vec(), None)
+    };
     let mut w = Writer::new();
-    w.byte(msg::KEX_ECDH_INIT).string(&q_c);
+    w.byte(msg::KEX_ECDH_INIT).string(&c_init);
     t.send(&w.0)?;
 
     let reply = loop {
@@ -334,25 +360,49 @@ fn run_kex(
     };
     let mut r = Reader::new(&reply[1..]);
     let k_s = r.string()?;
-    let q_s: [u8; 32] = r.string()?.try_into().or_else(|_| proto("bad server ephemeral key length"))?;
+    let s_reply = r.string()?;
     let sig = r.string()?;
+    let (ct, q_s) = if hybrid {
+        if s_reply.len() != MLKEM768_CT_LEN + 32 {
+            return proto("bad hybrid key exchange reply length");
+        }
+        s_reply.split_at(MLKEM768_CT_LEN)
+    } else {
+        (&s_reply[..0], s_reply)
+    };
+    let q_s: [u8; 32] = q_s.try_into().or_else(|_| proto("bad server ephemeral key length"))?;
     let server_key = PublicKey::from_blob(k_s)?;
     if !check(&server_key)? {
         return Err(Error::UnknownHostKey { fingerprint: server_key.fingerprint() });
     }
     let k = x25519_shared(&e, &q_s).ok_or_else(|| Error::Protocol("invalid server ephemeral key".into()))?;
+    // The shared secret K, already encoded for the hash and key derivation:
+    // mpint for curve25519-sha256 (RFC 8731), string of
+    // SHA-256(K_PQ || K_CL) for the hybrid.
+    let mut kw = Writer::new();
+    match &dk {
+        Some(dk) => {
+            let k_pq = mlkem768_decaps(dk, ct).ok_or_else(|| Error::Protocol("ML-KEM decapsulation failed".into()))?;
+            let mut s = Sha256::new();
+            s.update(&k_pq);
+            s.update(&k);
+            kw.string(&s.finalize());
+        }
+        None => {
+            kw.mpint(&k);
+        }
+    }
+    let k_enc = kw.0;
     let mut hw = Writer::new();
     hw.str(client_id).str(server_version).string(i_c).string(i_s).string(k_s);
-    hw.string(&q_c).string(&q_s).mpint(&k);
+    hw.string(&c_init).string(s_reply).raw(&k_enc);
     let h = Sha256::digest(&hw.0);
     if !server_key.verify_ssh_signature(&h, sig) {
         return Err(Error::BadHostSignature);
     }
     let sid: Vec<u8> = session_id.map(|s| s.to_vec()).unwrap_or_else(|| h.to_vec());
 
-    let mut kw = Writer::new();
-    kw.mpint(&k);
-    let k_mpint = kw.0;
+    let k_mpint = k_enc;
     let derive = |letter: u8| -> [u8; 64] {
         let mut s = Sha256::new();
         s.update(&k_mpint);
@@ -468,7 +518,7 @@ impl Handle {
     /// that arrive before the server's KEXINIT are queued for the caller.
     /// The host key must be the same as in the first exchange.
     fn rekey(&mut self, server_kexinit: Option<Vec<u8>>) -> Result<()> {
-        let i_c = our_kexinit(false, &self.ciphers, &self.macs);
+        let i_c = our_kexinit(false, &self.kex, &self.ciphers, &self.macs);
         self.t.send(&i_c)?;
         let mut queued: usize = self.inbox.iter().map(Vec::len).sum();
         let i_s = match server_kexinit {
@@ -492,7 +542,7 @@ impl Handle {
                 }
             },
         };
-        let neg = read_server_kexinit(&mut self.t, &i_s, &self.ciphers, &self.macs)?;
+        let neg = read_server_kexinit(&mut self.t, &i_s, &self.kex, &self.ciphers, &self.macs)?;
         let expected = self.server_key.clone();
         let mut check = |k: &PublicKey| -> Result<bool> {
             if *k == expected {
