@@ -13,4 +13,4 @@ name = "url"
 
 [dev-dependencies]
 # Used only by tests to compare output against the reference implementation.
-url_ref = { package = "url", version = "=2.5.8" }
+url_ref = { package = "url", version = "=2.5.9" }
