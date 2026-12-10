@@ -1,0 +1,16 @@
+[package]
+name = "rstd-jsonschema"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+license = "MIT OR Apache-2.0"
+description = "Dependency-free JSON Schema (Draft 2020-12 / Draft 7 core keywords) validator on RJSON's LightValue (RStd)."
+
+[lib]
+name = "rstd_jsonschema"
+
+[dependencies]
+rjson = { git = "https://github.com/aon-co-jp/RJSON", default-features = false }
+
+[dev-dependencies]
+rjson = { git = "https://github.com/aon-co-jp/RJSON", default-features = false }
