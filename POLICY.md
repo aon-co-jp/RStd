@@ -40,3 +40,7 @@
 ## サーバー側の決まり / Server-side rules (2026-12-11)
 - **日本語**: rstd-ssh のサーバー側は「認証前は認証以外を受けない」「exec・shell・転送は出さない」「署名方式は要求と一致必須」「チャネル数・溜め込み量に上限」を守る。SFTP は必ずルート配下に閉じ込める。根拠は PORTING.md の調査記録 2026-12-11。
 - **English**: The rstd-ssh server accepts nothing but auth before authentication, offers no exec, shell or forwarding, requires the signature algorithm to match the request, and caps channels and queued output. SFTP is always confined to its root. Reasons: PORTING.md research log 2026-12-11.
+
+## 秘密鍵ファイルの扱い / Private key files (2026-12-11)
+**日本語**: パスフレーズは呼び出し側がファイルか環境変数から渡し、誤りの文言やログに出さない。導出した鍵は使い終えたら 0 で上書きする。認証付き暗号(GCM・ChaCha20-Poly1305)はタグを定数時間で照合してから復号する。弱い形式(DES-EDE3-CBC・PBES1)は読まず、`ssh-keygen -p` での作り直しを案内する。試験用の鍵は使い捨てで、パスフレーズは試験コードに書いた固定の文字列だけ。
+**English**: Callers pass the passphrase from a file or environment variable; it never appears in errors or logs. Derived keys are zeroed after use. Authenticated ciphers (GCM, ChaCha20-Poly1305) check the tag in constant time before decrypting. Weak formats (DES-EDE3-CBC, PBES1) are not read; the error points to re-encrypting with `ssh-keygen -p`. Test keys are throwaway, with only the fixed passphrase written in the test code.
