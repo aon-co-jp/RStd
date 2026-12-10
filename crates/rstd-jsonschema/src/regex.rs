@@ -224,6 +224,13 @@ impl<'a> Parser<'a> {
                 };
                 cls(ClassItem::Prop(k, c == 'p'))
             }
+            'c' => match self.peek() {
+                Some(l) if l.is_ascii_alphabetic() => {
+                    self.i += 1;
+                    Node::Char(char::from(l as u8 % 32))
+                }
+                _ => return Err(RegexError::Unsupported("\\c without a letter".into())),
+            },
             'x' => Node::Char(self.hex(2)?),
             'u' => Node::Char(self.hex(4)?),
             c if c.is_ascii_alphanumeric() => {
