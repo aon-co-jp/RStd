@@ -1,0 +1,16 @@
+[package]
+name = "rstd-base64"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+license = "MIT OR Apache-2.0"
+description = "Dependency-free base64 with the base64 0.22 engine API (RStd)."
+
+[lib]
+name = "base64"
+
+[dependencies]
+
+[dev-dependencies]
+# Used only by tests to compare output against the reference implementation.
+base64_ref = { package = "base64", version = "=0.22.1" }
