@@ -136,3 +136,19 @@ fn sftp_basic_operations() {
     sftp.remove_dir(dir).unwrap();
     sftp.close().unwrap();
 }
+
+#[test]
+fn rsa_user_keys_pem_and_openssh() {
+    let e = need_env!();
+    for f in ["id_rsa_pem", "id_rsa"] {
+        let Ok(text) = std::fs::read_to_string(e.dir.join(f)) else { continue };
+        let key = PrivateKey::from_openssh(&text).unwrap();
+        assert_eq!(key.algorithm(), "rsa-sha2-256");
+        let mut h = connect(&e, "known_hosts").expect("connect");
+        assert!(h.authenticate_publickey(&e.user, &key).unwrap(), "rsa auth refused for {f}");
+        let mut ch = h.channel_open_session().unwrap();
+        let (out, _err, code) = ch.exec_collect("echo rsa-ok").unwrap();
+        assert_eq!(String::from_utf8_lossy(&out).trim(), "rsa-ok");
+        assert_eq!(code, Some(0));
+    }
+}

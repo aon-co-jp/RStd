@@ -1,7 +1,7 @@
 //! Ed25519 keys in OpenSSH formats (`ssh-ed25519 AAAA...` public keys and
 //! unencrypted `openssh-key-v1` private keys).
 
-use rstd_crypto::{b64_decode, b64_encode, ed25519_public, ed25519_sign, ed25519_verify, Sha256};
+use rstd_crypto::{b64_decode, b64_encode, ed25519_public, ed25519_sign, ed25519_verify, RsaHash, RsaPrivateKey, Sha256};
 
 use crate::wire::{proto, Error, Reader, Result, Writer};
 
@@ -86,46 +86,110 @@ impl PublicKey {
     }
 }
 
-/// An Ed25519 private key.
+/// A user private key: Ed25519 (`ssh-ed25519`) or RSA (signs with `rsa-sha2-256`).
 #[derive(Clone)]
 pub struct PrivateKey {
-    seed: [u8; 32],
-    public: PublicKey,
+    kind: Kind,
+}
+
+#[derive(Clone)]
+enum Kind {
+    Ed25519 { seed: [u8; 32], public: PublicKey },
+    Rsa(RsaPrivateKey),
 }
 
 impl std::fmt::Debug for PrivateKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "PrivateKey({})", self.public.fingerprint())
+        match &self.kind {
+            Kind::Ed25519 { public, .. } => write!(f, "PrivateKey({})", public.fingerprint()),
+            Kind::Rsa(k) => write!(f, "{k:?}"),
+        }
     }
 }
 
+pub const RSA: &str = "ssh-rsa";
+pub const RSA_SHA2_256: &str = "rsa-sha2-256";
+
 impl PrivateKey {
     pub fn from_seed(seed: [u8; 32]) -> Self {
-        PrivateKey { seed, public: PublicKey::from_bytes(ed25519_public(&seed)) }
+        PrivateKey { kind: Kind::Ed25519 { seed, public: PublicKey::from_bytes(ed25519_public(&seed)) } }
     }
 
+    /// The Ed25519 public key. Panics for RSA keys; use [`PrivateKey::public_blob`].
     pub fn public_key(&self) -> &PublicKey {
-        &self.public
+        match &self.kind {
+            Kind::Ed25519 { public, .. } => public,
+            Kind::Rsa(_) => panic!("public_key() is only for ssh-ed25519 keys; use public_blob()"),
+        }
+    }
+
+    /// Algorithm name used in userauth requests (`ssh-ed25519` or `rsa-sha2-256`).
+    pub fn algorithm(&self) -> &'static str {
+        match &self.kind {
+            Kind::Ed25519 { .. } => ED25519,
+            Kind::Rsa(_) => RSA_SHA2_256,
+        }
+    }
+
+    /// SSH public key blob.
+    pub fn public_blob(&self) -> Vec<u8> {
+        match &self.kind {
+            Kind::Ed25519 { public, .. } => public.to_blob(),
+            Kind::Rsa(k) => {
+                let mut w = Writer::new();
+                w.str(RSA).mpint(&k.public_key().e).mpint(&k.public_key().n);
+                w.0
+            }
+        }
+    }
+
+    /// `ssh-... AAAA...` public key line.
+    pub fn public_openssh(&self) -> String {
+        let alg = match &self.kind {
+            Kind::Ed25519 { .. } => ED25519,
+            Kind::Rsa(_) => RSA,
+        };
+        format!("{alg} {}", b64_encode(&self.public_blob()))
     }
 
     /// SSH signature blob over `data`.
     pub fn sign_ssh(&self, data: &[u8]) -> Vec<u8> {
-        let sig = ed25519_sign(&self.seed, data);
         let mut w = Writer::new();
-        w.str(ED25519).string(&sig);
+        match &self.kind {
+            Kind::Ed25519 { seed, .. } => {
+                w.str(ED25519).string(&ed25519_sign(seed, data));
+            }
+            Kind::Rsa(k) => {
+                let sig = k.sign(RsaHash::Sha256, data).expect("RSA signature self-check failed");
+                w.str(RSA_SHA2_256).string(&sig);
+            }
+        }
         w.0
     }
 
-    /// Parse an unencrypted `-----BEGIN OPENSSH PRIVATE KEY-----` file.
+    /// Parse an unencrypted private key file: `-----BEGIN OPENSSH PRIVATE KEY-----`
+    /// (ssh-ed25519 or ssh-rsa) or `-----BEGIN RSA PRIVATE KEY-----` (PKCS#1).
     pub fn from_openssh(text: &str) -> Result<Self> {
-        let body: String = text
-            .lines()
-            .map(str::trim)
-            .skip_while(|l| *l != "-----BEGIN OPENSSH PRIVATE KEY-----")
-            .skip(1)
-            .take_while(|l| *l != "-----END OPENSSH PRIVATE KEY-----")
-            .collect();
-        let data = b64_decode(&body).ok_or_else(|| Error::Protocol("bad base64 in private key".into()))?;
+        let pem = |label: &str| -> Option<Vec<u8>> {
+            let begin = format!("-----BEGIN {label}-----");
+            let end = format!("-----END {label}-----");
+            let lines: Vec<&str> = text.lines().map(str::trim).skip_while(|l| *l != begin).skip(1).take_while(|l| *l != end).collect();
+            if lines.is_empty() {
+                return None;
+            }
+            if lines.iter().any(|l| l.contains(':')) {
+                return Some(Vec::new()); // Proc-Type/DEK-Info: encrypted
+            }
+            b64_decode(&lines.concat())
+        };
+        if let Some(der) = pem("RSA PRIVATE KEY") {
+            if der.is_empty() {
+                return Err(Error::Unsupported("encrypted private keys (decrypt with ssh-keygen -p first)".into()));
+            }
+            let k = RsaPrivateKey::from_pkcs1_der(&der).ok_or_else(|| Error::Protocol("bad or unsupported RSA private key (2048 bits or more required)".into()))?;
+            return Ok(PrivateKey { kind: Kind::Rsa(k) });
+        }
+        let data = pem("OPENSSH PRIVATE KEY").ok_or_else(|| Error::Protocol("bad base64 in private key".into()))?;
         const MAGIC: &[u8] = b"openssh-key-v1\0";
         if !data.starts_with(MAGIC) {
             return proto("not an openssh-key-v1 private key");
@@ -146,6 +210,11 @@ impl PrivateKey {
             return proto("private key check bytes differ");
         }
         let alg = p.str()?;
+        if alg == RSA {
+            let (n, e, d, _iqmp, pp, q) = (p.string()?, p.string()?, p.string()?, p.string()?, p.string()?, p.string()?);
+            let k = RsaPrivateKey::from_components(n, e, d, pp, q).ok_or_else(|| Error::Protocol("bad or unsupported RSA private key (2048 bits or more required)".into()))?;
+            return Ok(PrivateKey { kind: Kind::Rsa(k) });
+        }
         if alg != ED25519 {
             return Err(Error::Unsupported(format!("private key type {alg}")));
         }
@@ -157,7 +226,7 @@ impl PrivateKey {
         let mut seed = [0u8; 32];
         seed.copy_from_slice(&sk[..32]);
         let key = Self::from_seed(seed);
-        if key.public.key != pk || sk[32..] != pk {
+        if key.public_key().key != pk || sk[32..] != pk {
             return proto("private key does not match its public key");
         }
         Ok(key)
