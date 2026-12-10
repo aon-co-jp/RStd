@@ -35,6 +35,8 @@ use std::fmt;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Draft {
     Draft7,
+    /// 2019-09: 配列形の `items` と `additionalItems`。`$recursiveRef` は非対応(読み込み時にエラー)。
+    Draft201909,
     Draft202012,
 }
 
@@ -99,6 +101,12 @@ pub struct Validator {
     node_res: HashMap<usize, String>,
     /// `資源URI#名前` → `$dynamicAnchor` の位置
     dyn_anchors: HashMap<String, Target>,
+    /// 登録した外部スキーマ内の解決できない参照(使われた時にエラー)
+    broken: HashMap<usize, String>,
+    /// `$schema` で版が変わる資源の根
+    node_draft: HashMap<usize, Draft>,
+    /// メタスキーマの `$vocabulary` に validation が無い
+    no_validation: bool,
 }
 
 /// 1 回で検証して真偽だけ返す。 / One-shot boolean check.
@@ -142,11 +150,20 @@ pub fn json_eq(a: &LightValue, b: &LightValue) -> bool {
     }
 }
 
-fn detect_draft(schema: &LightValue) -> Draft {
-    match schema.get("$schema").and_then(|s| s.as_str()) {
-        Some(s) if s.contains("draft-07") || s.contains("draft-06") || s.contains("draft-04") => Draft::Draft7,
-        _ => Draft::Draft202012,
+fn draft_of_uri(s: &str) -> Option<Draft> {
+    if s.contains("draft-07") || s.contains("draft-06") || s.contains("draft-04") {
+        Some(Draft::Draft7)
+    } else if s.contains("draft/2019-09/") {
+        Some(Draft::Draft201909)
+    } else if s.contains("draft/2020-12/") {
+        Some(Draft::Draft202012)
+    } else {
+        None
     }
+}
+
+fn detect_draft(schema: &LightValue) -> Draft {
+    schema.get("$schema").and_then(|s| s.as_str()).and_then(draft_of_uri).unwrap_or(Draft::Draft202012)
 }
 
 fn pct_decode(s: &str) -> Option<String> {
@@ -282,7 +299,8 @@ const LIST: &[&str] = &["allOf", "anyOf", "oneOf", "prefixItems", "items"];
 const MAP: &[&str] = &["properties", "patternProperties", "$defs", "definitions", "dependentSchemas", "dependencies"];
 
 struct Indexer<'a> {
-    draft: Draft,
+    node_draft: HashMap<usize, Draft>,
+    res_draft: HashMap<String, Draft>,
     docs: &'a [Box<LightValue>],
     resources: HashMap<String, (usize, String)>,
     anchors: HashMap<String, (usize, String)>,
@@ -296,7 +314,8 @@ struct Indexer<'a> {
 }
 
 impl<'a> Indexer<'a> {
-    fn walk(&mut self, doc: usize, node: &'a LightValue, ptr: String, base: String, res: String, depth: usize) {
+    #[allow(clippy::too_many_arguments)]
+    fn walk(&mut self, doc: usize, node: &'a LightValue, ptr: String, base: String, res: String, depth: usize, draft: Draft) {
         if depth > DEFAULT_MAX_DEPTH * 4 {
             self.errs.push(SchemaError { schema_path: ptr, message: "schema nested too deeply".into() });
             return;
@@ -304,7 +323,20 @@ impl<'a> Indexer<'a> {
         if !matches!(node, LightValue::Object(_)) || !self.visited.insert(addr(node)) {
             return;
         }
-        let d7 = self.draft == Draft::Draft7;
+        // 資源の根に `$schema` があれば、その版で解釈する(cross-draft)。
+        let mut draft = draft;
+        if depth == 0 || node.get("$id").is_some() {
+            if let Some(d) = node.get("$schema").and_then(|v| v.as_str()).and_then(draft_of_uri) {
+                if d != draft {
+                    draft = d;
+                    self.node_draft.insert(addr(node), d);
+                }
+            }
+        }
+        let d7 = draft == Draft::Draft7;
+        if draft == Draft::Draft201909 && node.get("$recursiveRef").is_some() {
+            self.errs.push(SchemaError { schema_path: format!("{ptr}/$recursiveRef"), message: "unsupported keyword '$recursiveRef' (2019-09)".into() });
+        }
         let mut base = base;
         let mut res = res;
         let has_ref = node.get("$ref").is_some();
@@ -316,6 +348,7 @@ impl<'a> Indexer<'a> {
                 let abs = split_frag(&abs).0.to_string();
                 self.resources.insert(abs.clone(), (doc, ptr.clone()));
                 self.node_res.insert(addr(node), abs.clone());
+                self.res_draft.insert(abs.clone(), draft);
                 base = abs.clone();
                 res = abs;
             }
@@ -351,21 +384,21 @@ impl<'a> Indexer<'a> {
         for kw in SINGLE {
             if let Some(s) = node.get(kw) {
                 if !(matches!(s, LightValue::Array(_))) {
-                    self.walk(doc, s, format!("{ptr}/{kw}"), base.clone(), res.clone(), depth + 1);
+                    self.walk(doc, s, format!("{ptr}/{kw}"), base.clone(), res.clone(), depth + 1, draft);
                 }
             }
         }
         for kw in LIST {
             if let Some(LightValue::Array(a)) = node.get(kw) {
                 for (i, s) in a.iter().enumerate() {
-                    self.walk(doc, s, format!("{ptr}/{kw}/{i}"), base.clone(), res.clone(), depth + 1);
+                    self.walk(doc, s, format!("{ptr}/{kw}/{i}"), base.clone(), res.clone(), depth + 1, draft);
                 }
             }
         }
         for kw in MAP {
             if let Some(LightValue::Object(m)) = node.get(kw) {
                 for (k, s) in m {
-                    self.walk(doc, s, format!("{ptr}/{kw}/{}", esc(k)), base.clone(), res.clone(), depth + 1);
+                    self.walk(doc, s, format!("{ptr}/{kw}/{}", esc(k)), base.clone(), res.clone(), depth + 1, draft);
                 }
             }
         }
@@ -420,6 +453,7 @@ struct Ctx<'v> {
     errs: Vec<ValidationError>,
     fast: bool,
     scope: Vec<&'v str>,
+    drafts: Vec<Draft>,
 }
 
 impl Validator {
@@ -450,9 +484,13 @@ impl Validator {
             dynrefs: HashMap::new(),
             node_res: HashMap::new(),
             dyn_anchors: HashMap::new(),
+            broken: HashMap::new(),
+            node_draft: HashMap::new(),
+            no_validation: false,
         };
         let mut ix = Indexer {
-            draft,
+            node_draft: HashMap::new(),
+            res_draft: HashMap::new(),
             docs: &v.docs,
             resources: HashMap::new(),
             anchors: HashMap::new(),
@@ -467,28 +505,34 @@ impl Validator {
             ix.resources.insert(b.clone(), (i, String::new()));
         }
         for (i, b) in bases.iter().enumerate() {
-            ix.walk(i, &v.docs[i], String::new(), b.clone(), b.clone(), 0);
+            ix.res_draft.insert(b.clone(), draft);
+            ix.walk(i, &v.docs[i], String::new(), b.clone(), b.clone(), 0, draft);
             ix.node_res.entry(addr(&v.docs[i])).or_insert_with(|| b.clone());
         }
         // 参照を解決する。参照先が未索引(未知のキーワードの中など)なら、そこも索引する。
         let mut refs = HashMap::new();
         let mut dynrefs = HashMap::new();
+        let mut broken: HashMap<usize, String> = HashMap::new();
         let mut i = 0;
         while i < ix.pending.len() {
-            let (a, _doc, path, base, _res, r, dynamic) = ix.pending[i].clone();
+            let (a, from_doc, path, base, _res, r, dynamic) = ix.pending[i].clone();
             i += 1;
             let abs = resolve_uri(&base, &r);
             let Some((tdoc, tptr)) = ix.lookup(&abs) else {
-                ix.errs.push(SchemaError {
-                    schema_path: path,
-                    message: format!("unresolvable reference '{r}' (resolved to '{abs}'; register external schemas with Validator::with_resources)"),
-                });
+                let message = format!("unresolvable reference '{r}' (resolved to '{abs}'; register external schemas with Validator::with_resources)");
+                if from_doc == 0 {
+                    ix.errs.push(SchemaError { schema_path: path, message });
+                } else {
+                    // 登録した外部スキーマの中の参照は、実際に使われた時だけエラーにする。
+                    broken.insert(a, message);
+                }
                 continue;
             };
             let node = walk_pointer(&v.docs[tdoc], &tptr).unwrap();
             if !ix.visited.contains(&addr(node)) {
                 let (b, rs) = ix.res_of(tdoc, &tptr);
-                ix.walk(tdoc, node, tptr.clone(), b, rs, 0);
+                let d = ix.res_draft.get(&rs).copied().unwrap_or(draft);
+                ix.walk(tdoc, node, tptr.clone(), b, rs, 1, d);
             }
             let (res, _) = ix.res_of(tdoc, &tptr);
             let t = Target { doc: tdoc, ptr: tptr, res };
@@ -505,6 +549,26 @@ impl Validator {
         let patterns = std::mem::take(&mut ix.patterns);
         let mut errs = std::mem::take(&mut ix.errs);
         let node_res = std::mem::take(&mut ix.node_res);
+        let node_draft = std::mem::take(&mut ix.node_draft);
+        // `$vocabulary`: 根の `$schema` が登録済みのメタスキーマなら、その語彙に従う。
+        let mut no_validation = false;
+        if let Some(ms) = v.docs[0].get("$schema").and_then(|x| x.as_str()) {
+            if let Some((d, p)) = ix.lookup(split_frag(ms).0) {
+                if let Some(LightValue::Object(voc)) = walk_pointer(&v.docs[d], &p).and_then(|m| m.get("$vocabulary")) {
+                    const KNOWN: &[&str] = &["core", "applicator", "unevaluated", "validation", "meta-data", "format-annotation", "format-assertion", "format", "content"];
+                    let known = |u: &str| {
+                        (u.starts_with("https://json-schema.org/draft/2020-12/vocab/") || u.starts_with("https://json-schema.org/draft/2019-09/vocab/"))
+                            && KNOWN.contains(&u.rsplit('/').next().unwrap_or(""))
+                    };
+                    for (u, req) in voc {
+                        if req.as_bool() == Some(true) && !known(u) {
+                            errs.push(SchemaError { schema_path: "/$schema".into(), message: format!("required vocabulary '{u}' is not supported") });
+                        }
+                    }
+                    no_validation = !voc.iter().any(|(u, _)| u.ends_with("/vocab/validation"));
+                }
+            }
+        }
         let dyn_anchors: HashMap<String, Target> = ix
             .dyn_anchors
             .iter()
@@ -515,6 +579,9 @@ impl Validator {
         v.dynrefs = dynrefs;
         v.node_res = node_res;
         v.dyn_anchors = dyn_anchors;
+        v.broken = broken;
+        v.node_draft = node_draft;
+        v.no_validation = no_validation;
         for (p, path) in patterns {
             if v.regexes.contains_key(&p) {
                 continue;
@@ -547,23 +614,24 @@ impl Validator {
     }
 
     pub fn is_valid(&self, instance: &LightValue) -> bool {
-        let mut cx = Ctx { errs: Vec::new(), fast: true, scope: Vec::new() };
+        let mut cx = Ctx { errs: Vec::new(), fast: true, scope: Vec::new(), drafts: Vec::new() };
         self.check(&self.docs[0], instance, &mut String::new(), "", 0, &mut cx);
         cx.errs.is_empty()
     }
 
     /// すべてのエラーを集める。 / Collect every error.
     pub fn validate(&self, instance: &LightValue) -> Result<(), Vec<ValidationError>> {
-        let mut cx = Ctx { errs: Vec::new(), fast: false, scope: Vec::new() };
+        let mut cx = Ctx { errs: Vec::new(), fast: false, scope: Vec::new(), drafts: Vec::new() };
         self.check(&self.docs[0], instance, &mut String::new(), "", 0, &mut cx);
         if cx.errs.is_empty() { Ok(()) } else { Err(cx.errs) }
     }
 
     /// 下位スキーマを試す(エラーは捨て、成否と注釈を返す)。
     fn try_sub<'v>(&'v self, s: &'v LightValue, inst: &LightValue, ip: &str, sp: &str, depth: usize, cx: &mut Ctx<'v>) -> (bool, Ann) {
-        let mut sub = Ctx { errs: Vec::new(), fast: true, scope: std::mem::take(&mut cx.scope) };
+        let mut sub = Ctx { errs: Vec::new(), fast: true, scope: std::mem::take(&mut cx.scope), drafts: std::mem::take(&mut cx.drafts) };
         let ann = self.check(s, inst, &mut ip.to_string(), sp, depth, &mut sub);
         cx.scope = sub.scope;
+        cx.drafts = sub.drafts;
         (sub.errs.is_empty(), ann)
     }
 
@@ -592,7 +660,17 @@ impl Validator {
             }
             None => false,
         };
+        let dpushed = match self.node_draft.get(&addr(s)) {
+            Some(d) => {
+                cx.drafts.push(*d);
+                true
+            }
+            None => false,
+        };
         let ann = self.check_obj(s, inst, ip, sp, depth, cx);
+        if dpushed {
+            cx.drafts.pop();
+        }
         if pushed {
             cx.scope.pop();
         }
@@ -620,7 +698,13 @@ impl Validator {
             }};
         }
         let get = |k: &str| o.get(k);
-        let d7 = self.draft == Draft::Draft7;
+        let dr = cx.drafts.last().copied().unwrap_or(self.draft);
+        let d7 = dr == Draft::Draft7;
+        let tuple_items = d7 || dr == Draft::Draft201909;
+        let val = !self.no_validation;
+        if let Some(m) = self.broken.get(&addr(o)) {
+            fail!("$ref", "{m}");
+        }
 
         if let Some(t) = self.refs.get(&addr(o)) {
             let node = self.node(t);
@@ -655,7 +739,7 @@ impl Validator {
             }
         }
 
-        if let Some(t) = get("type") {
+        if let Some(t) = get("type").filter(|_| val) {
             let k = kind(inst);
             let ok = |name: &str| name == k || (name == "number" && k == "integer");
             let pass = match t {
@@ -667,12 +751,12 @@ impl Validator {
                 fail!("type", "expected type {}, got {}", t.to_json(), k);
             }
         }
-        if let Some(LightValue::Array(e)) = get("enum") {
+        if let Some(LightValue::Array(e)) = get("enum").filter(|_| val) {
             if !e.iter().any(|x| json_eq(x, inst)) {
                 fail!("enum", "value is not one of the enum values");
             }
         }
-        if let Some(c) = get("const") {
+        if let Some(c) = get("const").filter(|_| val) {
             if !json_eq(c, inst) {
                 fail!("const", "value does not equal const {}", c.to_json());
             }
@@ -730,7 +814,7 @@ impl Validator {
         }
 
         match inst {
-            LightValue::Number(x) => {
+            LightValue::Number(x) if val => {
                 let x = *x;
                 let num = |k: &str| get(k).and_then(|v| v.as_f64());
                 if let Some(m) = num("minimum") {
@@ -751,13 +835,33 @@ impl Validator {
                     }
                 }
             }
-            LightValue::Str(st) => {
+            LightValue::Str(st) if val => {
                 let len = st.chars().count() as f64;
                 if let Some(m) = get("minLength").and_then(|v| v.as_f64()) {
                     if len < m { fail!("minLength", "string shorter than {m} characters"); }
                 }
                 if let Some(m) = get("maxLength").and_then(|v| v.as_f64()) {
                     if len > m { fail!("maxLength", "string longer than {m} characters"); }
+                }
+                if d7 {
+                    let enc = get("contentEncoding").and_then(|v| v.as_str());
+                    let decoded: Option<Vec<u8>> = match enc {
+                        Some(e) if e.eq_ignore_ascii_case("base64") => match base64_decode(st) {
+                            Some(b) => Some(b),
+                            None => {
+                                fail!("contentEncoding", "string is not valid base64");
+                                None
+                            }
+                        },
+                        _ => Some(st.as_bytes().to_vec()),
+                    };
+                    if let (Some(b), Some(mt)) = (decoded, get("contentMediaType").and_then(|v| v.as_str())) {
+                        if mt.eq_ignore_ascii_case("application/json")
+                            && std::str::from_utf8(&b).ok().and_then(|t| parse_light(t).ok()).is_none()
+                        {
+                            fail!("contentMediaType", "content is not valid JSON");
+                        }
+                    }
                 }
                 if let Some(p) = get("pattern").and_then(|v| v.as_str()) {
                     match self.regexes.get(p).map(|r| r.is_match(st)) {
@@ -770,17 +874,17 @@ impl Validator {
             }
             LightValue::Array(arr) => {
                 let n = arr.len() as f64;
-                if let Some(m) = get("minItems").and_then(|v| v.as_f64()) {
+                if let Some(m) = get("minItems").filter(|_| val).and_then(|v| v.as_f64()) {
                     if n < m { fail!("minItems", "array has fewer than {m} items"); }
                 }
-                if let Some(m) = get("maxItems").and_then(|v| v.as_f64()) {
+                if let Some(m) = get("maxItems").filter(|_| val).and_then(|v| v.as_f64()) {
                     if n > m { fail!("maxItems", "array has more than {m} items"); }
                 }
-                if get("uniqueItems").and_then(|v| v.as_bool()) == Some(true) {
+                if get("uniqueItems").filter(|_| val).and_then(|v| v.as_bool()) == Some(true) {
                     let dup = (0..arr.len()).any(|i| (i + 1..arr.len()).any(|j| json_eq(&arr[i], &arr[j])));
                     if dup { fail!("uniqueItems", "array items are not unique"); }
                 }
-                let (tuple, tuple_kw, rest, rest_kw) = if d7 {
+                let (tuple, tuple_kw, rest, rest_kw) = if tuple_items {
                     match get("items") {
                         Some(LightValue::Array(t)) => (Some(t.as_slice()), "items", get("additionalItems"), "additionalItems"),
                         other => (None, "items", other, "items"),
@@ -849,21 +953,25 @@ impl Validator {
             }
             LightValue::Object(obj) => {
                 let n = obj.len() as f64;
-                if let Some(m) = get("minProperties").and_then(|v| v.as_f64()) {
+                if let Some(m) = get("minProperties").filter(|_| val).and_then(|v| v.as_f64()) {
                     if n < m { fail!("minProperties", "object has fewer than {m} properties"); }
                 }
-                if let Some(m) = get("maxProperties").and_then(|v| v.as_f64()) {
+                if let Some(m) = get("maxProperties").filter(|_| val).and_then(|v| v.as_f64()) {
                     if n > m { fail!("maxProperties", "object has more than {m} properties"); }
                 }
                 let has = |name: &str| obj.iter().any(|(k, _)| k == name);
-                if let Some(LightValue::Array(req)) = get("required") {
+                if let Some(LightValue::Array(req)) = get("required").filter(|_| val) {
                     for r in req.iter().filter_map(|r| r.as_str()) {
                         if !has(r) {
                             fail!("required", "missing required property '{r}'");
                         }
                     }
                 }
-                let deps_kw = if d7 { "dependencies" } else { "dependentRequired" };
+                // `dependencies`(Draft 7)は 2019-09 以降でも互換のため受け付ける。
+                for deps_kw in ["dependencies", "dependentRequired"] {
+                if deps_kw == "dependentRequired" && (d7 || !val) {
+                    continue;
+                }
                 if let Some(LightValue::Object(deps)) = get(deps_kw) {
                     for (key, need) in deps {
                         if !has(key) {
@@ -877,12 +985,13 @@ impl Validator {
                                     }
                                 }
                             }
-                            sch if d7 => {
+                            sch if deps_kw == "dependencies" => {
                                 apply!(sch, inst, format!("{deps_kw}/{}", esc(key)));
                             }
                             _ => {}
                         }
                     }
+                }
                 }
                 if !d7 {
                     if let Some(LightValue::Object(deps)) = get("dependentSchemas") {
@@ -964,7 +1073,45 @@ impl Validator {
     }
 }
 
+/// 標準の base64(パディング必須)を復号する。 / Decode standard padded base64.
+fn base64_decode(s: &str) -> Option<Vec<u8>> {
+    let b = s.as_bytes();
+    if b.len() % 4 != 0 {
+        return None;
+    }
+    let val = |c: u8| -> Option<u32> {
+        Some(match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        } as u32)
+    };
+    let mut out = Vec::new();
+    for (ci, ch) in b.chunks(4).enumerate() {
+        let last = ci == b.len() / 4 - 1;
+        let pad = ch.iter().rev().take_while(|&&c| c == b'=').count();
+        if pad > 2 || (pad > 0 && !last) {
+            return None;
+        }
+        let mut n = 0u32;
+        for &c in &ch[..4 - pad] {
+            n = (n << 6) | val(c)?;
+        }
+        n <<= 6 * pad as u32;
+        let bytes = [(n >> 16) as u8, (n >> 8) as u8, n as u8];
+        out.extend_from_slice(&bytes[..3 - pad]);
+    }
+    Some(out)
+}
+
 fn multiple_of(x: f64, m: f64) -> bool {
+    // 整数は、逆数が整数の除数(0.5 など)の倍数。割り算のあふれを避ける。
+    if x.fract() == 0.0 && (1.0 / m).fract() == 0.0 && (1.0 / m).is_finite() {
+        return true;
+    }
     if x.fract() == 0.0 && m.fract() == 0.0 && x.abs() < 9.0e15 && m < 9.0e15 {
         return (x as i64) % (m as i64) == 0;
     }
