@@ -72,4 +72,19 @@ impl OpenSshChaCha {
         chacha20_xor(&self.k_main, 1, &nonce(seq), &mut out[4..]);
         Some(out)
     }
+
+    /// Open data sealed with no length prefix (aadlen 0, sequence number 0),
+    /// as OpenSSH uses this cipher for `openssh-key-v1` private key files.
+    pub fn open_no_length(&self, sealed: &[u8]) -> Option<Vec<u8>> {
+        if sealed.len() < 16 {
+            return None;
+        }
+        let (body, tag) = sealed.split_at(sealed.len() - 16);
+        if !ct_eq(&self.tag(0, body), tag) {
+            return None;
+        }
+        let mut out = body.to_vec();
+        chacha20_xor(&self.k_main, 1, &nonce(0), &mut out);
+        Some(out)
+    }
 }

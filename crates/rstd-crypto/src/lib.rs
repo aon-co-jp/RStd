@@ -22,7 +22,9 @@ pub use sha3::{sha3_256, sha3_512, shake128, shake256, Keccak};
 pub use mlkem::{mlkem768_check_ek, mlkem768_decaps, mlkem768_encaps, mlkem768_encaps_with, mlkem768_keygen, mlkem768_keygen_from_seed, MLKEM768_CT_LEN, MLKEM768_DK_LEN, MLKEM768_EK_LEN};
 pub use rsa::{RsaHash, RsaPrivateKey, RsaPublicKey};
 pub use curve25519::{ed25519_public, ed25519_sign, ed25519_verify, x25519, x25519_public, x25519_shared, X25519_BASEPOINT};
-pub use aes::{Aes, AesCtr};
+pub use aes::{aes_cbc_decrypt, aes_gcm_decrypt, aes_gcm_encrypt, Aes, AesCtr};
+mod legacy_kdf;
+pub use legacy_kdf::{evp_bytes_to_key_md5, md5, pbkdf2, Pbkdf2Prf};
 pub use openssh_chacha::OpenSshChaCha;
 pub use sha512::{HmacSha512, Sha384, Sha512, Sha512_224, Sha512_256};
 
