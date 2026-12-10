@@ -191,3 +191,40 @@ fn rekey_server_initiated_explicit_and_by_limit() {
     assert_eq!(String::from_utf8_lossy(&out).trim(), "2000000");
     assert!(h.rekey_count() >= 5, "expected client-initiated re-keys, got {}", h.rekey_count());
 }
+
+#[test]
+fn aes_ctr_with_every_mac() {
+    let e = need_env!();
+    let key = PrivateKey::from_openssh(&std::fs::read_to_string(e.dir.join("id_ed25519")).unwrap()).unwrap();
+    for cipher in ["aes128-ctr", "aes256-ctr"] {
+        for mac in client::MACS {
+            let kh = KnownHosts::load(e.dir.join("known_hosts")).unwrap();
+            let cfg = Config { ciphers: vec![cipher.into()], macs: vec![mac.to_string()], ..Config::default() };
+            let mut h = client::connect(Arc::new(cfg), ("127.0.0.1", e.port), KnownHostsHandler::new("127.0.0.1", e.port, kh))
+                .unwrap_or_else(|err| panic!("{cipher}/{mac}: {err}"));
+            assert!(h.authenticate_publickey(&e.user, &key).unwrap(), "{cipher}/{mac}: auth");
+            // 1.5 MB out crosses the server's 1M rekey limit under this cipher.
+            let mut ch = h.channel_open_session().unwrap();
+            let (out, _, st) = ch.exec_collect("head -c 1500000 /dev/urandom | tee /tmp/rstd-aes.bin | sha256sum; cat /tmp/rstd-aes.bin").unwrap();
+            assert_eq!(st, Some(0), "{cipher}/{mac}");
+            let (sum, data) = out.split_at(out.iter().position(|&b| b == b'\n').unwrap() + 1);
+            assert_eq!(data.len(), 1_500_000, "{cipher}/{mac}");
+            let ours: String = rstd_ssh::crypto::Sha256::digest(data).iter().map(|b| format!("{b:02x}")).collect();
+            assert!(String::from_utf8_lossy(sum).starts_with(&ours), "{cipher}/{mac}: data corrupted");
+            h.rekey_now().unwrap();
+            let mut ch = h.channel_open_session().unwrap();
+            ch.exec(true, "wc -c").unwrap();
+            ch.data(&vec![b'z'; 300_000]).unwrap();
+            ch.eof().unwrap();
+            let mut got = Vec::new();
+            while let Some(m) = ch.wait().unwrap() {
+                if let rstd_ssh::ChannelMsg::Data { data } = m {
+                    got.extend_from_slice(&data);
+                }
+            }
+            assert_eq!(String::from_utf8_lossy(&got).trim(), "300000", "{cipher}/{mac}");
+            assert!(h.rekey_count() >= 2, "{cipher}/{mac}: rekeys {}", h.rekey_count());
+            h.disconnect(11, "bye", "").unwrap();
+        }
+    }
+}
