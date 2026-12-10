@@ -15,7 +15,9 @@ const READDIR: u8 = 12;
 const REMOVE: u8 = 13;
 const MKDIR: u8 = 14;
 const RMDIR: u8 = 15;
+const SETSTAT: u8 = 9;
 const STAT: u8 = 17;
+const RENAME: u8 = 18;
 const STATUS: u8 = 101;
 const HANDLE: u8 = 102;
 const DATA: u8 = 103;
@@ -273,6 +275,35 @@ impl<'a> SftpSession<'a> {
         let mut w = Writer::new();
         w.str(path);
         self.expect_ok(REMOVE, &w.0)
+    }
+
+    /// Rename `from` to `to` (SSH_FXP_RENAME; fails if `to` exists on most servers).
+    pub fn rename(&mut self, from: &str, to: &str) -> Result<()> {
+        let mut w = Writer::new();
+        w.str(from).str(to);
+        self.expect_ok(RENAME, &w.0)
+    }
+
+    /// SSH_FXP_SETSTAT with the given size, permissions and mtime (each optional;
+    /// atime is set to the same value as mtime).
+    pub fn set_metadata(&mut self, path: &str, size: Option<u64>, permissions: Option<u32>, mtime: Option<u32>) -> Result<()> {
+        let mut flags = 0u32;
+        let mut a = Writer::new();
+        if let Some(s) = size {
+            flags |= 1;
+            a.u64(s);
+        }
+        if let Some(p) = permissions {
+            flags |= 4;
+            a.u32(p);
+        }
+        if let Some(t) = mtime {
+            flags |= 8;
+            a.u32(t).u32(t);
+        }
+        let mut w = Writer::new();
+        w.str(path).u32(flags).raw(&a.0);
+        self.expect_ok(SETSTAT, &w.0)
     }
 
     /// Close the channel.
