@@ -15,3 +15,9 @@
 - Planned: jsonschema, SSH (no external audit for crypto, so it needs especially careful testing).
 
 方針は POLICY.md / See POLICY.md for the rules.
+
+## jsonschema → rstd-jsonschema
+
+**日本語**: `jsonschema = "0.6x"` を `rstd-jsonschema = { git = "https://github.com/aon-co-jp/RStd" }` に替えます。値の型は serde_json ではなく RJSON の `LightValue` です。serde_json の値を持っているなら `rstd_jsonschema::parse_light(&value.to_string())` で変換します。対応: `jsonschema::validator_for(&s)?` → `Validator::new(&s)?`、`v.is_valid(&x)` → 同じ、`v.iter_errors(&x)` → `v.validate(&x)` の `Err(Vec<ValidationError>)`(`instance_path`・`schema_path`・`message` は文字列)。`format`・外部 `$ref`・`unevaluated*` に頼るスキーマは移せません(外部 `$ref` は読み込み時にエラー)。
+
+**English**: Replace `jsonschema = "0.6x"` with `rstd-jsonschema = { git = "https://github.com/aon-co-jp/RStd" }`. Values are RJSON `LightValue`, not serde_json; convert a serde_json value with `rstd_jsonschema::parse_light(&value.to_string())`. Mapping: `jsonschema::validator_for(&s)?` → `Validator::new(&s)?`, `v.is_valid(&x)` → same, `v.iter_errors(&x)` → `v.validate(&x)` returning `Err(Vec<ValidationError>)` (`instance_path`, `schema_path`, `message` are strings). Schemas relying on `format`, external `$ref` or `unevaluated*` cannot move (external `$ref` fails at load time).
