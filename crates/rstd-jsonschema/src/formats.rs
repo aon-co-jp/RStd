@@ -159,7 +159,8 @@ fn hostname(s: &str, idn: bool) -> bool {
     if s.is_empty() || s.len() > 253 {
         return false;
     }
-    s.split('.').all(|l| {
+    let mut ulabels = Vec::new();
+    let ok = s.split('.').all(|l| {
         let n = l.chars().count();
         if !(1..=63).contains(&n) || l.starts_with('-') || l.ends_with('-') {
             return false;
@@ -168,14 +169,69 @@ fn hostname(s: &str, idn: bool) -> bool {
         if let Some(p) = lower.strip_prefix("xn--") {
             // A-label は punycode を復号して U-label の規則で確かめる。
             return match punycode_decode(p) {
-                Some(u) if !u.is_empty() && !u.is_ascii() => idn_label_ok(&u),
+                Some(u) if !u.is_empty() && !u.is_ascii() && idn_label_ok(&u) => {
+                    ulabels.push(u);
+                    true
+                }
                 _ => false,
             };
         }
         if l.is_ascii() {
             return !(l.len() >= 4 && &l[2..4] == "--") && l.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-');
         }
-        idn && idn_label_ok(l)
+        if idn && idn_label_ok(l) {
+            ulabels.push(l.to_string());
+            return true;
+        }
+        false
+    });
+    ok && bidi_ok(&s, &ulabels)
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum Bidi {
+    L,
+    R,
+    AN,
+    EN,
+    Nsm,
+    Other,
+}
+
+fn bidi_class(c: char) -> Bidi {
+    match c as u32 {
+        0x0660..=0x0669 | 0x066B..=0x066C => Bidi::AN,
+        0x0030..=0x0039 | 0x06F0..=0x06F9 => Bidi::EN,
+        x if is_mark(c) && !(0x0900..=0x0DFF).contains(&x) => Bidi::Nsm,
+        0x0590..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF | 0x10800..=0x10FFF | 0x1E800..=0x1EFFF => Bidi::R,
+        _ if c.is_alphabetic() || is_mark(c) => Bidi::L,
+        _ => Bidi::Other,
+    }
+}
+
+/// RFC 5893 の Bidi 規則(R・AL・AN を含むドメインだけ)。 / RFC 5893 Bidi rule, applied to Bidi domains only.
+fn bidi_ok(domain: &str, ulabels: &[String]) -> bool {
+    let is_bidi_domain = domain.split('.').chain(ulabels.iter().map(|x| x.as_str())).any(|l| l.chars().any(|c| matches!(bidi_class(c), Bidi::R | Bidi::AN)));
+    if !is_bidi_domain {
+        return true;
+    }
+    let labels: Vec<String> = domain
+        .split('.')
+        .map(|l| if l.to_ascii_lowercase().starts_with("xn--") { punycode_decode(&l[4..]).unwrap_or_default() } else { l.to_string() })
+        .collect();
+    labels.iter().all(|l| {
+        let cl: Vec<Bidi> = l.chars().map(bidi_class).collect();
+        let Some(&first) = cl.first() else { return true };
+        let last = cl.iter().rev().find(|&&c| c != Bidi::Nsm).copied().unwrap_or(first);
+        if first == Bidi::R {
+            !cl.contains(&Bidi::L)
+                && !(cl.contains(&Bidi::EN) && cl.contains(&Bidi::AN))
+                && matches!(last, Bidi::R | Bidi::EN | Bidi::AN)
+        } else if first == Bidi::L {
+            !cl.iter().any(|c| matches!(c, Bidi::R | Bidi::AN)) && matches!(last, Bidi::L | Bidi::EN)
+        } else {
+            false
+        }
     })
 }
 
@@ -285,7 +341,7 @@ fn email(s: &str, idn: bool) -> bool {
         return false;
     }
     let local_ok = if local.starts_with('"') && local.ends_with('"') && local.len() >= 2 {
-        true
+        idn || local.is_ascii()
     } else {
         !local.starts_with('.')
             && !local.ends_with('.')
@@ -293,7 +349,7 @@ fn email(s: &str, idn: bool) -> bool {
             && local.chars().all(|c| c.is_ascii_alphanumeric() || "!#$%&'*+-/=?^_`{|}~.".contains(c) || (idn && !c.is_ascii()))
     };
     let domain_ok = if let Some(ip) = domain.strip_prefix('[').and_then(|d| d.strip_suffix(']')) {
-        match ip.strip_prefix("IPv6:") {
+        match ip.get(..5).filter(|p| p.eq_ignore_ascii_case("ipv6:")).map(|_| &ip[5..]) {
             Some(v6) => ipv6(v6),
             None => ipv4(ip),
         }
