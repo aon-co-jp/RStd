@@ -16,7 +16,7 @@ fn reports_json_pointers() {
 
 #[test]
 fn unsupported_regex_is_schema_error() {
-    for pat in [r"(?=a)", r"\1", r"\bword", r"\p{L}", "(a"] {
+    for pat in [r"(?=a)", r"\1", r"\bword", r"\p{Greek}", "(a"] {
         let s = format!(r#"{{"pattern":{}}}"#, rjson::quote_json(pat));
         let err = Validator::new(&p(&s)).err().unwrap_or_else(|| panic!("{pat} should be rejected"));
         assert_eq!(err.schema_path, "/pattern");
