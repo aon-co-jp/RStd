@@ -1,7 +1,14 @@
-//! RStd SSH — stage 1: the cryptographic building blocks an SSH
-//! implementation needs, all dependency-free and checked against official
-//! test vectors in `rstd-crypto`. No protocol code (key exchange, user
-//! authentication, channels) exists yet.
+//! RStd SSH — a dependency-free blocking SSH-2 client.
+//!
+//! * [`client`]: version exchange, KEXINIT, `curve25519-sha256` key exchange
+//!   with strict KEX, `ssh-ed25519` host key verified against `known_hosts`
+//!   (unknown or changed keys are refused), `chacha20-poly1305@openssh.com`,
+//!   public-key authentication, session channels (`exec`, subsystems).
+//! * [`sftp`]: minimal SFTP v3 (read/write/list/stat/mkdir/remove).
+//! * [`keys`], [`known_hosts`]: OpenSSH key and known_hosts formats.
+//!
+//! Interoperability is tested against a real OpenSSH sshd
+//! (`scripts/wsl-sshd-test.sh`, `tests/openssh.rs`).
 //!
 //! | SSH algorithm name               | Provided by                     |
 //! |----------------------------------|---------------------------------|
@@ -13,6 +20,18 @@
 //! AES-CTR is intentionally not provided: a software AES with lookup tables
 //! leaks key bits through cache timing, and a constant-time bitsliced AES
 //! has not been written and verified yet.
+
+pub mod client;
+pub mod keys;
+pub mod known_hosts;
+pub mod sftp;
+mod transport;
+mod wire;
+
+pub use client::{Channel, ChannelMsg};
+pub use keys::{PrivateKey, PublicKey};
+pub use known_hosts::KnownHosts;
+pub use wire::{Error, Result};
 
 /// Re-export of the primitives (also usable directly as `rstd_crypto`).
 pub mod crypto {
