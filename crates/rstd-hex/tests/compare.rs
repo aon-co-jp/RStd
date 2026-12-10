@@ -46,3 +46,17 @@ fn decode_matches_including_errors() {
     assert_eq!(v, b"Hello");
     let _unused: String = hex_ref::ToHex::encode_hex(&v);
 }
+
+#[test]
+fn every_byte_pair_matches() {
+    // All 65,536 two-byte inputs, so the branch-free nibble decoder is checked
+    // against hex 0.4.3 for every possible byte value.
+    for a in 0..=255u8 {
+        for b in 0..=255u8 {
+            let s = [a, b];
+            let x = hex::decode(s).map_err(|e| format!("{e:?}"));
+            let y = hex_ref::decode(s).map_err(|e| format!("{e:?}"));
+            assert_eq!(x, y, "{a} {b}");
+        }
+    }
+}

@@ -1,12 +1,12 @@
 //! Hex encoding with the `hex` 0.4 API: `encode`, `encode_upper`, `decode`,
 //! `decode_to_slice`, `encode_to_slice`, `ToHex`, `FromHex`, `FromHexError`.
 //! Errors (kind, character, position, order of checks) match hex 0.4.3.
+//! Encoding and decoding are branch-free and table-free (secrets such as
+//! keys do not leak through timing); only the error path branches.
 //! Not provided: the optional `serde` helpers.
 
 use std::fmt;
 
-const LOWER: &[u8; 16] = b"0123456789abcdef";
-const UPPER: &[u8; 16] = b"0123456789ABCDEF";
 
 /// Decoding error.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -30,8 +30,9 @@ impl fmt::Display for FromHexError {
     }
 }
 
-fn chars<'a>(data: &'a [u8], table: &'static [u8; 16]) -> impl Iterator<Item = char> + 'a {
-    data.iter().flat_map(move |&b| [table[(b >> 4) as usize] as char, table[(b & 15) as usize] as char])
+fn chars(data: &[u8], upper: bool) -> impl Iterator<Item = char> + '_ {
+    data.iter()
+        .flat_map(move |&b| [nibble_to_char(b >> 4, upper) as char, nibble_to_char(b & 15, upper) as char])
 }
 
 /// Types that can be hex-encoded.
@@ -42,10 +43,10 @@ pub trait ToHex {
 
 impl<T: AsRef<[u8]>> ToHex for T {
     fn encode_hex<U: std::iter::FromIterator<char>>(&self) -> U {
-        chars(self.as_ref(), LOWER).collect()
+        chars(self.as_ref(), false).collect()
     }
     fn encode_hex_upper<U: std::iter::FromIterator<char>>(&self) -> U {
-        chars(self.as_ref(), UPPER).collect()
+        chars(self.as_ref(), true).collect()
     }
 }
 
@@ -71,11 +72,12 @@ impl FromHex for Vec<u8> {
         if hex.len() % 2 != 0 {
             return Err(FromHexError::OddLength);
         }
-        let mut out = Vec::with_capacity(hex.len() / 2);
-        for (i, pair) in hex.chunks(2).enumerate() {
-            out.push(val(pair[0], 2 * i)? << 4 | val(pair[1], 2 * i + 1)?);
+        let mut out = vec![0u8; hex.len() / 2];
+        if ct_decode(hex, &mut out) {
+            Ok(out)
+        } else {
+            Err(first_error(hex))
         }
-        Ok(out)
     }
 }
 
@@ -112,10 +114,11 @@ pub fn decode_to_slice<T: AsRef<[u8]>>(data: T, out: &mut [u8]) -> Result<(), Fr
     if data.len() / 2 != out.len() {
         return Err(FromHexError::InvalidStringLength);
     }
-    for (i, byte) in out.iter_mut().enumerate() {
-        *byte = val(data[2 * i], 2 * i)? << 4 | val(data[2 * i + 1], 2 * i + 1)?;
+    if ct_decode(data, out) {
+        Ok(())
+    } else {
+        Err(first_error(data))
     }
-    Ok(())
 }
 
 /// Lower-case encode into `output`, whose length must be exactly twice the input.
@@ -125,8 +128,61 @@ pub fn encode_to_slice<T: AsRef<[u8]>>(input: T, output: &mut [u8]) -> Result<()
         return Err(FromHexError::InvalidStringLength);
     }
     for (i, &b) in input.iter().enumerate() {
-        output[2 * i] = LOWER[(b >> 4) as usize];
-        output[2 * i + 1] = LOWER[(b & 15) as usize];
+        output[2 * i] = nibble_to_char(b >> 4, false);
+        output[2 * i + 1] = nibble_to_char(b & 15, false);
     }
     Ok(())
+}
+
+// Branch-free, table-free nibble conversion so secrets (keys, tokens) do not
+// leak through cache or branch timing. Only the error path branches, and it
+// only runs once the input is already known to be invalid.
+
+/// -1 (all ones) if lo <= x <= hi, else 0. x, lo, hi in 0..=255.
+#[inline]
+fn in_range(x: i16, lo: i16, hi: i16) -> i16 {
+    ((lo - 1 - x) & (x - hi - 1)) >> 15
+}
+
+#[inline]
+fn nibble_to_char(n: u8, upper: bool) -> u8 {
+    let n = n as i16;
+    // '0'..'9' for 0..9; then 'a' (or 'A') for 10..15.
+    let letter_off: i16 = if upper { 7 } else { 39 };
+    let is_letter = in_range(n, 10, 15);
+    (n + 48 + (is_letter & letter_off)) as u8
+}
+
+/// (value, valid mask): valid is 0xFF when `c` is a hex digit, else 0.
+#[inline]
+fn char_to_nibble(c: u8) -> (u8, u8) {
+    let c = c as i16;
+    let dig = in_range(c, 48, 57);
+    let up = in_range(c, 65, 70);
+    let lo = in_range(c, 97, 102);
+    let v = (dig & (c - 48)) | (up & (c - 55)) | (lo & (c - 87));
+    (v as u8, (dig | up | lo) as u8)
+}
+
+/// Decode pairs into `out` without data-dependent branches; returns false
+/// if any character was invalid.
+fn ct_decode(data: &[u8], out: &mut [u8]) -> bool {
+    let mut ok: u8 = 0xFF;
+    for (i, byte) in out.iter_mut().enumerate() {
+        let (h, vh) = char_to_nibble(data[2 * i]);
+        let (l, vl) = char_to_nibble(data[2 * i + 1]);
+        ok &= vh & vl;
+        *byte = (h << 4) | l;
+    }
+    ok == 0xFF
+}
+
+/// Exact error (position and character) for input known to be invalid.
+fn first_error(data: &[u8]) -> FromHexError {
+    for (i, &c) in data.iter().enumerate() {
+        if let Err(e) = val(c, i) {
+            return e;
+        }
+    }
+    unreachable!("first_error called on valid input")
 }
