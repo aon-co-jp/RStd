@@ -5,7 +5,8 @@
 //!
 //! Algorithms: kex `curve25519-sha256` (RFC 8731) with OpenSSH strict KEX
 //! (`kex-strict-c-v00@openssh.com`, Terrapin countermeasure), host key
-//! `ssh-ed25519` (RFC 8709), cipher `chacha20-poly1305@openssh.com`,
+//! `ssh-ed25519` (RFC 8709), ciphers `chacha20-poly1305@openssh.com`,
+//! `aes256-ctr`, `aes128-ctr` with hmac-sha2-256/512 (plain or `-etm`),
 //! compression `none`. Re-keying (RFC 4253 §9) is done when the server
 //! sends KEXINIT and when `Config::rekey_limit` bytes have passed; the
 //! session id stays the first exchange hash and the host key must not change.
@@ -15,11 +16,11 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::Duration;
 
-use rstd_crypto::{os_random, x25519_public, x25519_shared, OpenSshChaCha, Sha256};
+use rstd_crypto::{os_random, x25519_public, x25519_shared, AesCtr, OpenSshChaCha, Sha256};
 
 use crate::keys::{PrivateKey, PublicKey, ED25519};
 use crate::known_hosts::KnownHosts;
-use crate::transport::Transport;
+use crate::transport::{Cipher, Transport};
 use crate::wire::{proto, Error, Reader, Result, Writer};
 
 pub(crate) mod msg {
@@ -56,9 +57,16 @@ pub(crate) mod msg {
 const KEX_ALGS: &[&str] = &["curve25519-sha256", "curve25519-sha256@libssh.org"];
 const KEX_STRICT_C: &str = "kex-strict-c-v00@openssh.com";
 const KEX_STRICT_S: &str = "kex-strict-s-v00@openssh.com";
-const CIPHER: &str = "chacha20-poly1305@openssh.com";
-// The AEAD cipher ignores the MAC, but the lists still have to intersect.
-const MACS: &[&str] = &["hmac-sha2-256-etm@openssh.com", "hmac-sha2-256", "hmac-sha2-512"];
+/// Supported ciphers, in default preference order.
+pub const CIPHERS: &[&str] = &["chacha20-poly1305@openssh.com", "aes256-ctr", "aes128-ctr"];
+/// Supported MACs (used with the CTR ciphers; the AEAD ignores the MAC,
+/// but the lists still have to intersect).
+pub const MACS: &[&str] = &["hmac-sha2-256-etm@openssh.com", "hmac-sha2-512-etm@openssh.com", "hmac-sha2-256", "hmac-sha2-512"];
+
+/// Limits on packets queued while a client-initiated re-key waits for the
+/// server (one window plus slack).
+const MAX_INBOX_PACKETS: usize = 1024;
+const MAX_INBOX_BYTES: usize = 4 * 1024 * 1024;
 
 const WINDOW: u32 = 2 * 1024 * 1024;
 const MAX_PACKET: u32 = 32 * 1024;
@@ -72,6 +80,10 @@ pub struct Config {
     /// Re-key after this many bytes (sent plus received) under one set of
     /// keys. Default 1 GiB.
     pub rekey_limit: u64,
+    /// Ciphers to offer, in preference order (subset of [`CIPHERS`]).
+    pub ciphers: Vec<String>,
+    /// MACs to offer, in preference order (subset of [`MACS`]).
+    pub macs: Vec<String>,
 }
 
 impl Default for Config {
@@ -81,6 +93,8 @@ impl Default for Config {
             inactivity_timeout: Some(Duration::from_secs(60)),
             connect_timeout: Some(Duration::from_secs(15)),
             rekey_limit: 1 << 30,
+            ciphers: CIPHERS.iter().map(|s| s.to_string()).collect(),
+            macs: MACS.iter().map(|s| s.to_string()).collect(),
         }
     }
 }
@@ -123,6 +137,8 @@ pub struct Handle {
     strict: bool,
     rekey_limit: u64,
     rekeys: u32,
+    ciphers: Vec<String>,
+    macs: Vec<String>,
     /// Packets that arrived while we waited for the server's KEXINIT.
     inbox: VecDeque<Vec<u8>>,
 }
@@ -162,15 +178,26 @@ pub fn connect<A: ToSocketAddrs, H: Handler>(config: Arc<Config>, addrs: A, mut 
     let mut t = Transport::new(stream)?;
     let server_version = t.exchange_versions(&config.client_id)?;
 
-    let i_c = our_kexinit(true);
+    for c in &config.ciphers {
+        if !CIPHERS.contains(&c.as_str()) {
+            return Err(Error::Unsupported(format!("cipher {c}")));
+        }
+    }
+    for m in &config.macs {
+        if !MACS.contains(&m.as_str()) {
+            return Err(Error::Unsupported(format!("mac {m}")));
+        }
+    }
+    let i_c = our_kexinit(true, &config.ciphers, &config.macs);
     t.send(&i_c)?;
     let i_s = t.recv()?;
     if i_s.first() != Some(&msg::KEXINIT) {
         return proto("first server packet is not KEXINIT");
     }
-    let strict = read_server_kexinit(&mut t, &i_s)?;
+    let neg = read_server_kexinit(&mut t, &i_s, &config.ciphers, &config.macs)?;
+    let strict = neg.strict;
     let mut check = |k: &PublicKey| handler.check_server_key(k);
-    let (session_id, server_key) = run_kex(&mut t, &config.client_id, &server_version, &i_c, &i_s, !strict, strict, None, &mut check)?;
+    let (session_id, server_key) = run_kex(&mut t, &config.client_id, &server_version, &i_c, &i_s, &neg, !strict, strict, None, &mut check)?;
 
     let mut h = Handle {
         t,
@@ -184,6 +211,8 @@ pub fn connect<A: ToSocketAddrs, H: Handler>(config: Arc<Config>, addrs: A, mut 
         rekey_limit: config.rekey_limit,
         rekeys: 0,
         inbox: VecDeque::new(),
+        ciphers: config.ciphers.clone(),
+        macs: config.macs.clone(),
     };
     let mut w = Writer::new();
     w.byte(msg::SERVICE_REQUEST).str("ssh-userauth");
@@ -199,7 +228,7 @@ pub fn connect<A: ToSocketAddrs, H: Handler>(config: Arc<Config>, addrs: A, mut 
     Ok(h)
 }
 
-fn our_kexinit(initial: bool) -> Vec<u8> {
+fn our_kexinit(initial: bool, ciphers: &[String], macs: &[String]) -> Vec<u8> {
     let mut cookie = [0u8; 16];
     os_random(&mut cookie);
     let mut kex_list: Vec<&str> = KEX_ALGS.to_vec();
@@ -208,15 +237,29 @@ fn our_kexinit(initial: bool) -> Vec<u8> {
     }
     let mut w = Writer::new();
     w.byte(msg::KEXINIT).raw(&cookie);
-    w.str(&name_list(&kex_list)).str(ED25519).str(CIPHER).str(CIPHER);
-    w.str(&name_list(MACS)).str(&name_list(MACS)).str("none").str("none").str("").str("");
+    let c = ciphers.join(",");
+    let m = macs.join(",");
+    w.str(&name_list(&kex_list)).str(ED25519).str(&c).str(&c);
+    w.str(&m).str(&m).str("none").str("none").str("").str("");
     w.bool(false).u32(0);
     w.0
 }
 
-/// Check the server's KEXINIT; returns whether it offers strict KEX.
-/// A wrongly guessed first kex packet is read and dropped.
-fn read_server_kexinit(t: &mut Transport, i_s: &[u8]) -> Result<bool> {
+/// Algorithms agreed in one KEXINIT exchange.
+struct Negotiated {
+    strict: bool,
+    enc_cs: String,
+    enc_sc: String,
+    mac_cs: String,
+    mac_sc: String,
+}
+
+/// Check the server's KEXINIT and pick algorithms (RFC 4253 §7.1: the
+/// client's first choice that the server also lists). A wrongly guessed
+/// first kex packet is read and dropped.
+fn read_server_kexinit(t: &mut Transport, i_s: &[u8], ciphers: &[String], macs: &[String]) -> Result<Negotiated> {
+    let ciphers: Vec<&str> = ciphers.iter().map(String::as_str).collect();
+    let macs: Vec<&str> = macs.iter().map(String::as_str).collect();
     let mut r = Reader::new(&i_s[1..]);
     r.raw(16)?;
     let s_kex = r.str()?;
@@ -231,16 +274,30 @@ fn read_server_kexinit(t: &mut Transport, i_s: &[u8]) -> Result<bool> {
     let first_follows = r.bool()?;
     choose("kex", KEX_ALGS, s_kex)?;
     choose("host key", &[ED25519], s_hostkey)?;
-    choose("cipher (client to server)", &[CIPHER], s_enc_cs)?;
-    choose("cipher (server to client)", &[CIPHER], s_enc_sc)?;
-    choose("mac", MACS, s_mac_cs)?;
-    choose("mac", MACS, s_mac_sc)?;
+    let enc_cs = choose("cipher (client to server)", &ciphers, s_enc_cs)?;
+    let enc_sc = choose("cipher (server to client)", &ciphers, s_enc_sc)?;
+    let mac_cs = choose("mac (client to server)", &macs, s_mac_cs)?;
+    let mac_sc = choose("mac (server to client)", &macs, s_mac_sc)?;
     choose("compression", &["none"], s_cmp_cs)?;
     choose("compression", &["none"], s_cmp_sc)?;
     if first_follows && !s_kex.starts_with(KEX_ALGS[0]) {
         t.recv()?;
     }
-    Ok(s_kex.split(',').any(|a| a == KEX_STRICT_S))
+    let strict = s_kex.split(',').any(|a| a == KEX_STRICT_S);
+    Ok(Negotiated { strict, enc_cs, enc_sc, mac_cs, mac_sc })
+}
+
+fn make_cipher(enc: &str, mac: &str, iv: &[u8; 64], key: &[u8; 64], mac_key: &[u8; 64]) -> Cipher {
+    let iv16: [u8; 16] = iv[..16].try_into().unwrap();
+    let ctr = match enc {
+        "aes128-ctr" => AesCtr::new(&key[..16], &iv16),
+        "aes256-ctr" => AesCtr::new(&key[..32], &iv16),
+        _ => return Cipher::ChaCha(OpenSshChaCha::new(key)),
+    };
+    let sha512 = mac.starts_with("hmac-sha2-512");
+    let etm = mac.ends_with("-etm@openssh.com");
+    let n = if sha512 { 64 } else { 32 };
+    Cipher::Ctr { ctr, mac_key: mac_key[..n].to_vec(), sha512, etm }
 }
 
 /// ECDH, host key check, NEWKEYS and switch to the new keys. `session_id`
@@ -253,6 +310,7 @@ fn run_kex(
     server_version: &str,
     i_c: &[u8],
     i_s: &[u8],
+    neg: &Negotiated,
     allow_noise: bool,
     reset_seq: bool,
     session_id: Option<&[u8]>,
@@ -312,11 +370,11 @@ fn run_kex(
         out[32..].copy_from_slice(&k2);
         out
     };
-    let key_cs = derive(b'C');
-    let key_sc = derive(b'D');
+    let tx = make_cipher(&neg.enc_cs, &neg.mac_cs, &derive(b'A'), &derive(b'C'), &derive(b'E'));
+    let rx = make_cipher(&neg.enc_sc, &neg.mac_sc, &derive(b'B'), &derive(b'D'), &derive(b'F'));
 
     t.send(&[msg::NEWKEYS])?;
-    t.set_tx(OpenSshChaCha::new(&key_cs));
+    t.set_tx(tx);
     if reset_seq {
         t.tx_seq = 0;
     }
@@ -329,7 +387,7 @@ fn run_kex(
             other => return proto(format!("expected NEWKEYS, got {other:?}")),
         }
     }
-    t.set_rx(OpenSshChaCha::new(&key_sc));
+    t.set_rx(rx);
     if reset_seq {
         t.rx_seq = 0;
     }
@@ -410,8 +468,9 @@ impl Handle {
     /// that arrive before the server's KEXINIT are queued for the caller.
     /// The host key must be the same as in the first exchange.
     fn rekey(&mut self, server_kexinit: Option<Vec<u8>>) -> Result<()> {
-        let i_c = our_kexinit(false);
+        let i_c = our_kexinit(false, &self.ciphers, &self.macs);
         self.t.send(&i_c)?;
+        let mut queued: usize = self.inbox.iter().map(Vec::len).sum();
         let i_s = match server_kexinit {
             Some(p) => p,
             None => loop {
@@ -421,11 +480,19 @@ impl Handle {
                     Some(&msg::DISCONNECT) => return Err(disconnect_err(&p)),
                     Some(&(msg::IGNORE | msg::DEBUG | msg::UNIMPLEMENTED)) => continue,
                     None => return proto("empty packet"),
-                    Some(_) => self.inbox.push_back(p),
+                    Some(_) => {
+                        // Bounded so a peer that stalls the exchange cannot grow
+                        // our memory without limit (cf. russh CVE-2026-102821).
+                        queued += p.len();
+                        if self.inbox.len() >= MAX_INBOX_PACKETS || queued > MAX_INBOX_BYTES {
+                            return proto("too much data while waiting for the server's KEXINIT");
+                        }
+                        self.inbox.push_back(p);
+                    }
                 }
             },
         };
-        read_server_kexinit(&mut self.t, &i_s)?;
+        let neg = read_server_kexinit(&mut self.t, &i_s, &self.ciphers, &self.macs)?;
         let expected = self.server_key.clone();
         let mut check = |k: &PublicKey| -> Result<bool> {
             if *k == expected {
@@ -435,7 +502,7 @@ impl Handle {
             }
         };
         let sid = self.session_id.clone();
-        run_kex(&mut self.t, &self.client_id, &self.server_version, &i_c, &i_s, true, self.strict, Some(&sid), &mut check)?;
+        run_kex(&mut self.t, &self.client_id, &self.server_version, &i_c, &i_s, &neg, true, self.strict, Some(&sid), &mut check)?;
         self.rekeys += 1;
         Ok(())
     }
