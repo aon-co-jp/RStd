@@ -18,7 +18,7 @@ pub use rsa::{RsaHash, RsaPrivateKey, RsaPublicKey};
 pub use curve25519::{ed25519_public, ed25519_sign, ed25519_verify, x25519, x25519_public, x25519_shared, X25519_BASEPOINT};
 pub use aes::{Aes, AesCtr};
 pub use openssh_chacha::OpenSshChaCha;
-pub use sha512::{HmacSha512, Sha512};
+pub use sha512::{HmacSha512, Sha384, Sha512, Sha512_224, Sha512_256};
 
 // ---------------------------------------------------------------- SHA-256
 
@@ -548,5 +548,42 @@ pub fn os_random(buf: &mut [u8]) {
     {
         let _ = buf;
         compile_error!("rstd-crypto: no OS randomness source for this target");
+    }
+}
+
+// ---------------------------------------------------------------- SHA-224
+
+/// SHA-224 (FIPS 180-4): SHA-256 with its own IV, truncated to 28 bytes.
+#[derive(Clone)]
+pub struct Sha224(Sha256);
+
+impl Default for Sha224 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Sha224 {
+    pub fn new() -> Self {
+        let mut s = Sha256::new();
+        s.h = [
+            0xc1059ed8, 0x367cd507, 0x3070dd17, 0xf70e5939, 0xffc00b31, 0x68581511, 0x64f98fa7,
+            0xbefa4fa4,
+        ];
+        Sha224(s)
+    }
+    pub fn update(&mut self, data: &[u8]) {
+        self.0.update(data)
+    }
+    pub fn finalize(self) -> [u8; 28] {
+        let full = self.0.finalize();
+        let mut out = [0u8; 28];
+        out.copy_from_slice(&full[..28]);
+        out
+    }
+    pub fn digest(data: &[u8]) -> [u8; 28] {
+        let mut s = Self::new();
+        s.update(data);
+        s.finalize()
     }
 }
