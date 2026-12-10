@@ -28,3 +28,16 @@ fn sha512_truncated() {
     assert_eq!(hex(&Sha512_256::digest(TWO_BLOCK_512)), "3928e184fb8690f840da3988121d31be65cb9d3ef83ee6146feac861e19b563a");
     assert_eq!(hex(&Sha512_224::digest(TWO_BLOCK_512)), "23fec5bb94d60b23308192640b0c453335d664734fe40e7268674af9");
 }
+
+#[test]
+fn sha1_fips_and_rfc3174() {
+    use rstd_crypto::Sha1;
+    assert_eq!(hex(&Sha1::digest(b"abc")), "a9993e364706816aba3e25717850c26c9cd0d89d");
+    assert_eq!(hex(&Sha1::digest(TWO_BLOCK_256)), "84983e441c3bd26ebaae4aa1f95129e5e54670f1");
+    assert_eq!(hex(&Sha1::digest(b"")), "da39a3ee5e6b4b0d3255bfef95601890afd80709");
+    let mut s = Sha1::new();
+    for _ in 0..1_000_000 / 1000 {
+        s.update(&[b'a'; 1000]);
+    }
+    assert_eq!(hex(&s.finalize()), "34aa973cd4c4daa4f61eeb2bdbad27316534016f");
+}
