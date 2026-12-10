@@ -3,5 +3,9 @@
 version = 3
 
 [[package]]
+name = "rstd-cookie"
+version = "0.1.0"
+
+[[package]]
 name = "rstd-walk"
 version = "0.1.0"
