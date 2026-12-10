@@ -1,0 +1,10 @@
+[package]
+name = "rstd-thiserror-compare"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "Test-only: compares rstd-thiserror with thiserror (the real derive must be reachable as `thiserror`)."
+
+[dependencies]
+ours = { package = "rstd-thiserror", path = "../rstd-thiserror" }
+thiserror = "=2.0.21"

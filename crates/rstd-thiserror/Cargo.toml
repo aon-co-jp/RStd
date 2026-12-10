@@ -1,0 +1,16 @@
+[package]
+name = "rstd-thiserror"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+license = "MIT OR Apache-2.0"
+description = "thiserror 2.x-compatible #[derive(Error)] using only the built-in proc_macro crate (RStd)."
+
+[lib]
+name = "thiserror"
+proc-macro = true
+
+[features]
+default = ["std"]
+std = []
+
