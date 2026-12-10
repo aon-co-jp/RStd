@@ -1,0 +1,20 @@
+[package]
+name = "rstd-sha1"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+license = "MIT OR Apache-2.0"
+description = "sha1 0.10/0.11-compatible SHA-1 built on rstd-crypto (RStd)."
+
+[lib]
+name = "sha1"
+
+[dependencies]
+rstd-crypto = { path = "../rstd-crypto" }
+sha2 = { package = "rstd-sha2", path = "../rstd-sha2" }
+
+[dev-dependencies]
+# Used only by tests to compare output against the reference implementation.
+sha1_ref = { package = "sha1", version = "=0.10.6" }
+hmac_ref = { package = "hmac", version = "=0.12.1" }
+hmac = { package = "rstd-hmac", path = "../rstd-hmac" }
