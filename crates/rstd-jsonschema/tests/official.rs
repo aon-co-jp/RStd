@@ -42,7 +42,12 @@ fn run(dir: &std::path::Path, version: u32, draft: Draft, optional: bool) -> BTr
         let name = f.file_name().unwrap().to_string_lossy().to_string();
         let text = std::fs::read_to_string(f).unwrap();
         let doc = parse_light(&text).unwrap();
-        for case in doc.get("tests").and_then(LightValue::as_array).unwrap_or(&[]) {
+        let raw = rstd_jsonschema::bignum::raw_numbers(&text).unwrap();
+        // 原文の表を、接頭辞で切り出して付け直す。
+        let sub = |pre: &str| -> std::collections::HashMap<String, String> {
+            raw.iter().filter_map(|(k, v)| k.strip_prefix(pre).filter(|r| r.is_empty() || r.starts_with('/')).map(|r| (r.to_string(), v.clone()))).collect()
+        };
+        for (ci, case) in doc.get("tests").and_then(LightValue::as_array).unwrap_or(&[]).iter().enumerate() {
             if !compatible(case.get("compatibility").and_then(LightValue::as_str), version) {
                 continue;
             }
@@ -63,14 +68,14 @@ fn run(dir: &std::path::Path, version: u32, draft: Draft, optional: bool) -> BTr
                 .map(|o| o.iter().map(|(k, v)| (k.as_str(), v)).collect())
                 .unwrap_or_default();
             let fmt = bucket == "format (assertion, optional)" || name.starts_with("format");
-            let v = Validator::with_resources(case.get("schema").unwrap(), draft, &ext).map(|v| if fmt && !tags.contains(&"format-annotation") { v.assert_formats(true) } else { v });
-            for test in case.get("tests").and_then(LightValue::as_array).unwrap() {
+            let v = Validator::with_resources(case.get("schema").unwrap(), draft, &ext).map(|v| v.with_raw_number_map(&sub(&format!("/tests/{ci}/schema")))).map(|v| if fmt && !tags.contains(&"format-annotation") { v.assert_formats(true) } else { v });
+            for (ti, test) in case.get("tests").and_then(LightValue::as_array).unwrap().iter().enumerate() {
                 t.total += 1;
                 let want = test.get("valid").and_then(LightValue::as_bool).unwrap();
                 let got = match &v {
                     Ok(v) => {
                         let d = test.get("data").unwrap();
-                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| v.is_valid(d))).ok()
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| v.validate_with_raw(d, sub(&format!("/tests/{ci}/tests/{ti}/data"))).is_ok())).ok()
                     }
                     Err(_) => None,
                 };
