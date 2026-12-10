@@ -167,3 +167,7 @@
 - FIPS 203 §7.2/7.3 key checks. The first version compared decode/re-encode, which passed bad keys because our decode does not reduce mod q; the test caught it and the check now compares coefficients against q directly.
 - Measured against a real OpenSSH 9.9p1 server offering only the hybrid (connect, exec, rekey); local OpenSSH 9.6 without ML-KEM falls back to curve25519 in the full suite.
 - Not adopted: mlkem768nistp256 / mlkem1024nistp384 (not OpenSSH defaults; would need P-256/P-384).
+
+### rstd-jsonschema 追記 / addendum (2026-12-11)
+- 追記(ja): Bidi は RFC 5893 の規則を仕様書から実装(文字の分類は主要な範囲での近似)。Bowtie の試験枠組みは Bowtie の公開されている命令の形(start・dialect・run・stop、1行 JSON)に合わせた例 `examples/bowtie.rs`。Bowtie のコンテナには未登録。
+- Addendum (en): Bidi follows RFC 5893 from the RFC text (character classes approximated by major ranges). The Bowtie harness `examples/bowtie.rs` follows Bowtie's documented line protocol (start/dialect/run/stop); not yet registered as a Bowtie container.
