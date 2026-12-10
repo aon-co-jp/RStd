@@ -173,12 +173,26 @@ source = "git+https://github.com/aon-co-jp/RJSON#de6ec9684349c45f1ab743f0217046f
 [[package]]
 name = "rstd-cookie"
 version = "0.1.0"
+dependencies = [
+ "rstd-crypto",
+]
+
+[[package]]
+name = "rstd-crypto"
+version = "0.1.0"
 
 [[package]]
 name = "rstd-jsonschema"
 version = "0.1.0"
 dependencies = [
  "rjson",
+]
+
+[[package]]
+name = "rstd-ssh"
+version = "0.1.0"
+dependencies = [
+ "rstd-crypto",
 ]
 
 [[package]]

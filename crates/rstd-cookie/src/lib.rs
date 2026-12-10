@@ -12,7 +12,7 @@ use std::marker::PhantomData;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[doc(hidden)]
-pub mod crypto;
+pub use rstd_crypto as crypto;
 mod jar;
 mod secure;
 
