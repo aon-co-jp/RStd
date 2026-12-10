@@ -302,7 +302,7 @@ fn read_server_kexinit(t: &mut Transport, i_s: &[u8], kex: &[String], ciphers: &
     Ok(Negotiated { strict, kex: kex_alg, enc_cs, enc_sc, mac_cs, mac_sc })
 }
 
-fn make_cipher(enc: &str, mac: &str, iv: &[u8; 64], key: &[u8; 64], mac_key: &[u8; 64]) -> Cipher {
+pub(crate) fn make_cipher(enc: &str, mac: &str, iv: &[u8; 64], key: &[u8; 64], mac_key: &[u8; 64]) -> Cipher {
     let iv16: [u8; 16] = iv[..16].try_into().unwrap();
     let ctr = match enc {
         "aes128-ctr" => AesCtr::new(&key[..16], &iv16),
