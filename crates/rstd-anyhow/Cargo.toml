@@ -1,0 +1,20 @@
+[package]
+name = "rstd-anyhow"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+license = "MIT OR Apache-2.0"
+description = "anyhow 1.x-compatible error type with no dependencies (RStd)."
+
+[lib]
+name = "anyhow"
+
+[features]
+# Accepted so `features = ["backtrace"]` / `default-features = false` keep compiling.
+default = ["std"]
+std = []
+backtrace = []
+
+[dev-dependencies]
+# Used only by tests to compare output against the reference implementation.
+anyhow_ref = { package = "anyhow", version = "=1.0.105" }
