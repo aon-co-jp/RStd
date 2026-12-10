@@ -62,7 +62,8 @@ fn run(dir: &std::path::Path, version: u32, draft: Draft, optional: bool) -> BTr
                 .and_then(LightValue::as_object)
                 .map(|o| o.iter().map(|(k, v)| (k.as_str(), v)).collect())
                 .unwrap_or_default();
-            let v = Validator::with_resources(case.get("schema").unwrap(), draft, &ext);
+            let fmt = bucket == "format (assertion, optional)" || name.starts_with("format");
+            let v = Validator::with_resources(case.get("schema").unwrap(), draft, &ext).map(|v| if fmt && !tags.contains(&"format-annotation") { v.assert_formats(true) } else { v });
             for test in case.get("tests").and_then(LightValue::as_array).unwrap() {
                 t.total += 1;
                 let want = test.get("valid").and_then(LightValue::as_bool).unwrap();
@@ -75,7 +76,7 @@ fn run(dir: &std::path::Path, version: u32, draft: Draft, optional: bool) -> BTr
                 };
                 if got == Some(want) {
                     t.pass += 1;
-                } else if bucket != "format (assertion, optional)" {
+                } else if bucket != "required" || !name.starts_with("format") {
                     eprintln!(
                         "FAIL [{version}] {bucket} {name}: {} / {}{}",
                         case.get("description").and_then(LightValue::as_str).unwrap_or(""),
