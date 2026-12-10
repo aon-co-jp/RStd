@@ -1,0 +1,16 @@
+[package]
+name = "rstd-url"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+license = "MIT OR Apache-2.0"
+description = "Dependency-free WHATWG URL parser with a url-crate-compatible API (RStd)."
+
+[lib]
+name = "url"
+
+[dependencies]
+
+[dev-dependencies]
+# Used only by tests to compare output against the reference implementation.
+url_ref = { package = "url", version = "=2.5.8" }
