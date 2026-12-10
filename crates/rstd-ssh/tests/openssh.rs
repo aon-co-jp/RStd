@@ -152,3 +152,42 @@ fn rsa_user_keys_pem_and_openssh() {
         assert_eq!(code, Some(0));
     }
 }
+
+#[test]
+fn rekey_server_initiated_explicit_and_by_limit() {
+    let e = need_env!();
+    // Server side: the test sshd has `RekeyLimit 1M`, so 4 MB of output
+    // makes it send KEXINIT several times.
+    let mut h = login(&e);
+    let mut ch = h.channel_open_session().unwrap();
+    let (out, _, status) = ch.exec_collect("head -c 4000000 /dev/zero").unwrap();
+    assert_eq!((out.len(), status), (4_000_000, Some(0)));
+    let server_rekeys = h.rekey_count();
+    assert!(server_rekeys >= 2, "expected server-initiated re-keys, got {server_rekeys}");
+    // Explicit re-key, then the connection still works.
+    h.rekey_now().unwrap();
+    assert_eq!(h.rekey_count(), server_rekeys + 1);
+    let mut ch = h.channel_open_session().unwrap();
+    let (out, _, _) = ch.exec_collect("echo after-rekey").unwrap();
+    assert_eq!(String::from_utf8_lossy(&out), "after-rekey\n");
+    h.disconnect(11, "bye", "").unwrap();
+
+    // Client side: a small limit makes us start the re-keys while sending.
+    let kh = KnownHosts::load(e.dir.join("known_hosts")).unwrap();
+    let cfg = Config { rekey_limit: 200_000, ..Config::default() };
+    let mut h = client::connect(Arc::new(cfg), ("127.0.0.1", e.port), KnownHostsHandler::new("127.0.0.1", e.port, kh)).unwrap();
+    let key = PrivateKey::from_openssh(&std::fs::read_to_string(e.dir.join("id_ed25519")).unwrap()).unwrap();
+    assert!(h.authenticate_publickey(&e.user, &key).unwrap());
+    let mut ch = h.channel_open_session().unwrap();
+    ch.exec(true, "wc -c").unwrap();
+    ch.data(&vec![b'y'; 2_000_000]).unwrap();
+    ch.eof().unwrap();
+    let mut out = Vec::new();
+    while let Some(m) = ch.wait().unwrap() {
+        if let rstd_ssh::ChannelMsg::Data { data } = m {
+            out.extend_from_slice(&data);
+        }
+    }
+    assert_eq!(String::from_utf8_lossy(&out).trim(), "2000000");
+    assert!(h.rekey_count() >= 5, "expected client-initiated re-keys, got {}", h.rekey_count());
+}

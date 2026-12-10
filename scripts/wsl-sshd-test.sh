@@ -33,6 +33,7 @@ KexAlgorithms curve25519-sha256,curve25519-sha256@libssh.org
 HostKeyAlgorithms ssh-ed25519
 PubkeyAcceptedAlgorithms ssh-ed25519,rsa-sha2-256
 Ciphers chacha20-poly1305@openssh.com
+RekeyLimit 1M
 Subsystem sftp /usr/lib/openssh/sftp-server
 LogLevel VERBOSE
 CFG

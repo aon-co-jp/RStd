@@ -6,8 +6,9 @@
 //! Algorithms: kex `curve25519-sha256` (RFC 8731) with OpenSSH strict KEX
 //! (`kex-strict-c-v00@openssh.com`, Terrapin countermeasure), host key
 //! `ssh-ed25519` (RFC 8709), cipher `chacha20-poly1305@openssh.com`,
-//! compression `none`. Re-keying is not implemented: a server-initiated
-//! KEXINIT after the first exchange ends the connection with an error.
+//! compression `none`. Re-keying (RFC 4253 §9) is done when the server
+//! sends KEXINIT and when `Config::rekey_limit` bytes have passed; the
+//! session id stays the first exchange hash and the host key must not change.
 
 use std::collections::VecDeque;
 use std::net::{TcpStream, ToSocketAddrs};
@@ -68,6 +69,9 @@ pub struct Config {
     pub client_id: String,
     pub inactivity_timeout: Option<Duration>,
     pub connect_timeout: Option<Duration>,
+    /// Re-key after this many bytes (sent plus received) under one set of
+    /// keys. Default 1 GiB.
+    pub rekey_limit: u64,
 }
 
 impl Default for Config {
@@ -76,6 +80,7 @@ impl Default for Config {
             client_id: format!("SSH-2.0-RStd_{}", env!("CARGO_PKG_VERSION")),
             inactivity_timeout: Some(Duration::from_secs(60)),
             connect_timeout: Some(Duration::from_secs(15)),
+            rekey_limit: 1 << 30,
         }
     }
 }
@@ -114,6 +119,12 @@ pub struct Handle {
     server_key: PublicKey,
     next_channel: u32,
     authenticated: bool,
+    client_id: String,
+    strict: bool,
+    rekey_limit: u64,
+    rekeys: u32,
+    /// Packets that arrived while we waited for the server's KEXINIT.
+    inbox: VecDeque<Vec<u8>>,
 }
 
 fn name_list(v: &[&str]) -> String {
@@ -151,23 +162,61 @@ pub fn connect<A: ToSocketAddrs, H: Handler>(config: Arc<Config>, addrs: A, mut 
     let mut t = Transport::new(stream)?;
     let server_version = t.exchange_versions(&config.client_id)?;
 
-    // --- KEXINIT
+    let i_c = our_kexinit(true);
+    t.send(&i_c)?;
+    let i_s = t.recv()?;
+    if i_s.first() != Some(&msg::KEXINIT) {
+        return proto("first server packet is not KEXINIT");
+    }
+    let strict = read_server_kexinit(&mut t, &i_s)?;
+    let mut check = |k: &PublicKey| handler.check_server_key(k);
+    let (session_id, server_key) = run_kex(&mut t, &config.client_id, &server_version, &i_c, &i_s, !strict, strict, None, &mut check)?;
+
+    let mut h = Handle {
+        t,
+        session_id,
+        server_version,
+        server_key,
+        next_channel: 0,
+        authenticated: false,
+        client_id: config.client_id.clone(),
+        strict,
+        rekey_limit: config.rekey_limit,
+        rekeys: 0,
+        inbox: VecDeque::new(),
+    };
+    let mut w = Writer::new();
+    w.byte(msg::SERVICE_REQUEST).str("ssh-userauth");
+    h.t.send(&w.0)?;
+    loop {
+        let p = h.next()?;
+        match p[0] {
+            msg::SERVICE_ACCEPT => break,
+            msg::EXT_INFO => continue,
+            m => return proto(format!("expected SERVICE_ACCEPT, got {m}")),
+        }
+    }
+    Ok(h)
+}
+
+fn our_kexinit(initial: bool) -> Vec<u8> {
     let mut cookie = [0u8; 16];
     os_random(&mut cookie);
     let mut kex_list: Vec<&str> = KEX_ALGS.to_vec();
-    kex_list.push(KEX_STRICT_C);
+    if initial {
+        kex_list.push(KEX_STRICT_C);
+    }
     let mut w = Writer::new();
     w.byte(msg::KEXINIT).raw(&cookie);
     w.str(&name_list(&kex_list)).str(ED25519).str(CIPHER).str(CIPHER);
     w.str(&name_list(MACS)).str(&name_list(MACS)).str("none").str("none").str("").str("");
     w.bool(false).u32(0);
-    let i_c = w.0;
-    t.send(&i_c)?;
+    w.0
+}
 
-    let i_s = t.recv()?;
-    if i_s.first() != Some(&msg::KEXINIT) {
-        return proto("first server packet is not KEXINIT");
-    }
+/// Check the server's KEXINIT; returns whether it offers strict KEX.
+/// A wrongly guessed first kex packet is read and dropped.
+fn read_server_kexinit(t: &mut Transport, i_s: &[u8]) -> Result<bool> {
     let mut r = Reader::new(&i_s[1..]);
     r.raw(16)?;
     let s_kex = r.str()?;
@@ -188,13 +237,27 @@ pub fn connect<A: ToSocketAddrs, H: Handler>(config: Arc<Config>, addrs: A, mut 
     choose("mac", MACS, s_mac_sc)?;
     choose("compression", &["none"], s_cmp_cs)?;
     choose("compression", &["none"], s_cmp_sc)?;
-    let strict = s_kex.split(',').any(|a| a == KEX_STRICT_S);
     if first_follows && !s_kex.starts_with(KEX_ALGS[0]) {
-        // wrong guess: the next packet must be discarded
         t.recv()?;
     }
+    Ok(s_kex.split(',').any(|a| a == KEX_STRICT_S))
+}
 
-    // --- ECDH
+/// ECDH, host key check, NEWKEYS and switch to the new keys. `session_id`
+/// is `None` for the first exchange (H becomes the session id) and the
+/// original id on re-key (RFC 4253 §7.2). Returns (H, host key).
+#[allow(clippy::too_many_arguments)]
+fn run_kex(
+    t: &mut Transport,
+    client_id: &str,
+    server_version: &str,
+    i_c: &[u8],
+    i_s: &[u8],
+    allow_noise: bool,
+    reset_seq: bool,
+    session_id: Option<&[u8]>,
+    check: &mut dyn FnMut(&PublicKey) -> Result<bool>,
+) -> Result<(Vec<u8>, PublicKey)> {
     let mut e = [0u8; 32];
     os_random(&mut e);
     let q_c = x25519_public(&e);
@@ -206,7 +269,7 @@ pub fn connect<A: ToSocketAddrs, H: Handler>(config: Arc<Config>, addrs: A, mut 
         let p = t.recv()?;
         match p.first() {
             Some(&msg::KEX_ECDH_REPLY) => break p,
-            Some(&(msg::IGNORE | msg::DEBUG)) if !strict => continue,
+            Some(&(msg::IGNORE | msg::DEBUG)) if allow_noise => continue,
             Some(&msg::DISCONNECT) => return Err(disconnect_err(&p)),
             other => return proto(format!("unexpected message {other:?} during key exchange")),
         }
@@ -216,18 +279,18 @@ pub fn connect<A: ToSocketAddrs, H: Handler>(config: Arc<Config>, addrs: A, mut 
     let q_s: [u8; 32] = r.string()?.try_into().or_else(|_| proto("bad server ephemeral key length"))?;
     let sig = r.string()?;
     let server_key = PublicKey::from_blob(k_s)?;
-    if !handler.check_server_key(&server_key)? {
+    if !check(&server_key)? {
         return Err(Error::UnknownHostKey { fingerprint: server_key.fingerprint() });
     }
     let k = x25519_shared(&e, &q_s).ok_or_else(|| Error::Protocol("invalid server ephemeral key".into()))?;
     let mut hw = Writer::new();
-    hw.str(&config.client_id).str(&server_version).string(&i_c).string(&i_s).string(k_s);
+    hw.str(client_id).str(server_version).string(i_c).string(i_s).string(k_s);
     hw.string(&q_c).string(&q_s).mpint(&k);
     let h = Sha256::digest(&hw.0);
     if !server_key.verify_ssh_signature(&h, sig) {
         return Err(Error::BadHostSignature);
     }
-    let session_id = h.to_vec();
+    let sid: Vec<u8> = session_id.map(|s| s.to_vec()).unwrap_or_else(|| h.to_vec());
 
     let mut kw = Writer::new();
     kw.mpint(&k);
@@ -237,7 +300,7 @@ pub fn connect<A: ToSocketAddrs, H: Handler>(config: Arc<Config>, addrs: A, mut 
         s.update(&k_mpint);
         s.update(&h);
         s.update(&[letter]);
-        s.update(&session_id);
+        s.update(&sid);
         let k1 = s.finalize();
         let mut s = Sha256::new();
         s.update(&k_mpint);
@@ -254,36 +317,24 @@ pub fn connect<A: ToSocketAddrs, H: Handler>(config: Arc<Config>, addrs: A, mut 
 
     t.send(&[msg::NEWKEYS])?;
     t.set_tx(OpenSshChaCha::new(&key_cs));
-    if strict {
+    if reset_seq {
         t.tx_seq = 0;
     }
     loop {
         let p = t.recv()?;
         match p.first() {
             Some(&msg::NEWKEYS) => break,
-            Some(&(msg::IGNORE | msg::DEBUG)) if !strict => continue,
+            Some(&(msg::IGNORE | msg::DEBUG)) if allow_noise => continue,
             Some(&msg::DISCONNECT) => return Err(disconnect_err(&p)),
             other => return proto(format!("expected NEWKEYS, got {other:?}")),
         }
     }
     t.set_rx(OpenSshChaCha::new(&key_sc));
-    if strict {
+    if reset_seq {
         t.rx_seq = 0;
     }
-
-    let mut h = Handle { t, session_id, server_version, server_key, next_channel: 0, authenticated: false };
-    let mut w = Writer::new();
-    w.byte(msg::SERVICE_REQUEST).str("ssh-userauth");
-    h.t.send(&w.0)?;
-    loop {
-        let p = h.next()?;
-        match p[0] {
-            msg::SERVICE_ACCEPT => break,
-            msg::EXT_INFO => continue,
-            m => return proto(format!("expected SERVICE_ACCEPT, got {m}")),
-        }
-    }
-    Ok(h)
+    t.bytes = 0;
+    Ok((h.to_vec(), server_key))
 }
 
 fn disconnect_err(p: &[u8]) -> Error {
@@ -307,23 +358,86 @@ impl Handle {
     /// Next message for the upper layers; transport-level noise is handled here.
     fn next(&mut self) -> Result<Vec<u8>> {
         loop {
+            if let Some(p) = self.inbox.pop_front() {
+                return Ok(p);
+            }
+            if self.t.bytes >= self.rekey_limit {
+                self.rekey(None)?;
+                continue;
+            }
             let p = self.t.recv()?;
             match p.first() {
                 None => return proto("empty packet"),
                 Some(&msg::DISCONNECT) => return Err(disconnect_err(&p)),
                 Some(&(msg::IGNORE | msg::DEBUG | msg::UNIMPLEMENTED)) => continue,
-                Some(&msg::KEXINIT) => return Err(Error::Unsupported("re-keying".into())),
+                Some(&msg::KEXINIT) => {
+                    self.rekey(Some(p))?;
+                    continue;
+                }
                 Some(&msg::GLOBAL_REQUEST) => {
                     let mut r = Reader::new(&p[1..]);
                     let _name = r.string()?;
                     if r.bool()? {
-                        self.t.send(&[msg::REQUEST_FAILURE])?;
+                        self.send(&[msg::REQUEST_FAILURE])?;
                     }
                     continue;
                 }
                 Some(_) => return Ok(p),
             }
         }
+    }
+
+    /// Send a packet, re-keying first once `Config::rekey_limit` bytes
+    /// have passed under the current keys.
+    pub(crate) fn send(&mut self, payload: &[u8]) -> Result<()> {
+        if self.t.bytes >= self.rekey_limit {
+            self.rekey(None)?;
+        }
+        self.t.send(payload)
+    }
+
+    /// Start a key re-exchange now (RFC 4253 §9).
+    pub fn rekey_now(&mut self) -> Result<()> {
+        self.rekey(None)
+    }
+
+    /// Number of completed re-key exchanges on this connection.
+    pub fn rekey_count(&self) -> u32 {
+        self.rekeys
+    }
+
+    /// Re-key. `server_kexinit` is set when the server started it. Packets
+    /// that arrive before the server's KEXINIT are queued for the caller.
+    /// The host key must be the same as in the first exchange.
+    fn rekey(&mut self, server_kexinit: Option<Vec<u8>>) -> Result<()> {
+        let i_c = our_kexinit(false);
+        self.t.send(&i_c)?;
+        let i_s = match server_kexinit {
+            Some(p) => p,
+            None => loop {
+                let p = self.t.recv()?;
+                match p.first() {
+                    Some(&msg::KEXINIT) => break p,
+                    Some(&msg::DISCONNECT) => return Err(disconnect_err(&p)),
+                    Some(&(msg::IGNORE | msg::DEBUG | msg::UNIMPLEMENTED)) => continue,
+                    None => return proto("empty packet"),
+                    Some(_) => self.inbox.push_back(p),
+                }
+            },
+        };
+        read_server_kexinit(&mut self.t, &i_s)?;
+        let expected = self.server_key.clone();
+        let mut check = |k: &PublicKey| -> Result<bool> {
+            if *k == expected {
+                Ok(true)
+            } else {
+                proto("host key changed during re-key")
+            }
+        };
+        let sid = self.session_id.clone();
+        run_kex(&mut self.t, &self.client_id, &self.server_version, &i_c, &i_s, true, self.strict, Some(&sid), &mut check)?;
+        self.rekeys += 1;
+        Ok(())
     }
 
     /// Public-key authentication (signature sent directly, no probe).
@@ -338,7 +452,7 @@ impl Handle {
         let mut w = Writer::new();
         w.byte(msg::USERAUTH_REQUEST).str(user).str("ssh-connection").str("publickey").bool(true);
         w.str(alg).string(&blob).string(&sig);
-        self.t.send(&w.0)?;
+        self.send(&w.0)?;
         loop {
             let p = self.next()?;
             match p[0] {
@@ -362,38 +476,36 @@ impl Handle {
         self.next_channel += 1;
         let mut w = Writer::new();
         w.byte(msg::CHANNEL_OPEN).str("session").u32(local).u32(WINDOW).u32(MAX_PACKET);
-        self.t.send(&w.0)?;
-        loop {
-            let p = self.next()?;
-            let mut r = Reader::new(&p[1..]);
-            match p[0] {
-                msg::CHANNEL_OPEN_CONFIRMATION => {
-                    if r.u32()? != local {
-                        return proto("confirmation for another channel");
-                    }
-                    let remote = r.u32()?;
-                    let remote_window = r.u32()?;
-                    let remote_max = r.u32()?;
-                    return Ok(Channel {
-                        h: self,
-                        local,
-                        remote,
-                        remote_window,
-                        remote_max,
-                        consumed: 0,
-                        pending: VecDeque::new(),
-                        closed: false,
-                        close_sent: false,
-                    });
+        self.send(&w.0)?;
+        let p = self.next()?;
+        let mut r = Reader::new(&p[1..]);
+        match p[0] {
+            msg::CHANNEL_OPEN_CONFIRMATION => {
+                if r.u32()? != local {
+                    return proto("confirmation for another channel");
                 }
-                msg::CHANNEL_OPEN_FAILURE => {
-                    r.u32()?;
-                    let code = r.u32()?;
-                    let desc = r.str()?;
-                    return Err(Error::Channel(format!("open failed ({code}): {desc}")));
-                }
-                m => return proto(format!("unexpected message {m} while opening channel")),
+                let remote = r.u32()?;
+                let remote_window = r.u32()?;
+                let remote_max = r.u32()?;
+                return Ok(Channel {
+                    h: self,
+                    local,
+                    remote,
+                    remote_window,
+                    remote_max,
+                    consumed: 0,
+                    pending: VecDeque::new(),
+                    closed: false,
+                    close_sent: false,
+                });
             }
+            msg::CHANNEL_OPEN_FAILURE => {
+                r.u32()?;
+                let code = r.u32()?;
+                let desc = r.str()?;
+                return Err(Error::Channel(format!("open failed ({code}): {desc}")));
+            }
+            m => return proto(format!("unexpected message {m} while opening channel")),
         }
     }
 
@@ -440,7 +552,7 @@ impl Channel<'_> {
     fn request(&mut self, kind: &str, want_reply: bool, extra: &[u8]) -> Result<()> {
         let mut w = Writer::new();
         w.byte(msg::CHANNEL_REQUEST).u32(self.remote).str(kind).bool(want_reply).raw(extra);
-        self.h.t.send(&w.0)
+        self.h.send(&w.0)
     }
 
     /// Run a command (`exec` request).
@@ -471,7 +583,7 @@ impl Channel<'_> {
             let n = data.len().min(self.remote_window as usize).min(self.remote_max.saturating_sub(64).max(1) as usize);
             let mut w = Writer::new();
             w.byte(msg::CHANNEL_DATA).u32(self.remote).string(&data[..n]);
-            self.h.t.send(&w.0)?;
+            self.h.send(&w.0)?;
             self.remote_window -= n as u32;
             data = &data[n..];
         }
@@ -481,7 +593,7 @@ impl Channel<'_> {
     pub fn eof(&mut self) -> Result<()> {
         let mut w = Writer::new();
         w.byte(msg::CHANNEL_EOF).u32(self.remote);
-        self.h.t.send(&w.0)
+        self.h.send(&w.0)
     }
 
     pub fn close(&mut self) -> Result<()> {
@@ -491,7 +603,7 @@ impl Channel<'_> {
         self.close_sent = true;
         let mut w = Writer::new();
         w.byte(msg::CHANNEL_CLOSE).u32(self.remote);
-        self.h.t.send(&w.0)
+        self.h.send(&w.0)
     }
 
     /// Next event, or `None` once the channel is closed.
@@ -530,7 +642,7 @@ impl Channel<'_> {
                 if self.consumed >= WINDOW / 2 {
                     let mut w = Writer::new();
                     w.byte(msg::CHANNEL_WINDOW_ADJUST).u32(self.remote).u32(self.consumed);
-                    self.h.t.send(&w.0)?;
+                    self.h.send(&w.0)?;
                     self.consumed = 0;
                 }
                 match ext {
@@ -560,7 +672,7 @@ impl Channel<'_> {
                         if want_reply {
                             let mut w = Writer::new();
                             w.byte(msg::CHANNEL_FAILURE).u32(self.remote);
-                            self.h.t.send(&w.0)?;
+                            self.h.send(&w.0)?;
                         }
                         return Ok(None);
                     }

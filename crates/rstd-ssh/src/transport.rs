@@ -16,6 +16,8 @@ pub(crate) struct Transport {
     writer: TcpStream,
     pub tx_seq: u32,
     pub rx_seq: u32,
+    /// Bytes sent plus received since the last key exchange.
+    pub bytes: u64,
     tx: Option<OpenSshChaCha>,
     rx: Option<OpenSshChaCha>,
 }
@@ -23,7 +25,7 @@ pub(crate) struct Transport {
 impl Transport {
     pub fn new(stream: TcpStream) -> Result<Self> {
         let writer = stream.try_clone()?;
-        Ok(Transport { reader: BufReader::new(stream), writer, tx_seq: 0, rx_seq: 0, tx: None, rx: None })
+        Ok(Transport { reader: BufReader::new(stream), writer, tx_seq: 0, rx_seq: 0, bytes: 0, tx: None, rx: None })
     }
 
     /// Send our identification string and read the server's (RFC 4253 §4.2).
@@ -79,6 +81,7 @@ impl Transport {
             None => pkt,
         };
         self.writer.write_all(&out)?;
+        self.bytes += out.len() as u64;
         self.tx_seq = self.tx_seq.wrapping_add(1);
         Ok(())
     }
@@ -109,6 +112,7 @@ impl Transport {
             }
         };
         self.rx_seq = self.rx_seq.wrapping_add(1);
+        self.bytes += 4 + body.len() as u64;
         let pad = body[0] as usize;
         if pad < 4 || pad + 1 > body.len() {
             return proto("bad padding length");
