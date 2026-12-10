@@ -145,4 +145,5 @@
 
 **日本語**: 出典: https://github.com/Stranger6667/jsonschema/issues/1829 (date-time に ASCII 以外の数字を通す誤り → 採用: ASCII 数字だけ受理)、/issues/1715 (正規表現の判定不能が `not` で反転し不正な値を通す → 採用: 判定不能は外へ伝えて失敗)、/issues/1496 (format-assertion 語彙 → 採用: 語彙があれば検査を有効化)、https://github.com/json-schema-org/json-schema-spec/pull/1644 (time の閏秒 → 不採用: 公式試験に合わせ UTC 23:59:60 だけ許す)。IBM DataPower の日付範囲の誤り(https://www.ibm.com/support/pages/node/6556240)から、月ごとの日数と閏年を確かめる。コードは写していない。
 **English**: Sources: Stranger6667/jsonschema #1829 (non-ASCII digits accepted in date-time; adopted ASCII-only), #1715 (regex errors flipped by `not`; adopted: undecidable propagates as failure), #1496 (format-assertion vocabulary; adopted), json-schema-spec PR #1644 (leap seconds in time; not adopted, we follow the suite and allow only UTC 23:59:60), IBM DataPower day-range bug (we check days per month and leap years). No code copied.
-
+- 追記(ja): hostname・idn-hostname は RFC 3492(punycode)・RFC 5891/5892(文脈規則)、uri-template は RFC 6570 の文法を仕様書から実装。Bidi 規則(RFC 5893)と IDNA の対応表は未対応(表が大きく、依存ゼロ方針と量の兼ね合いで保留)。
+- Addendum (en): hostname/idn-hostname implement RFC 3492 (punycode) and RFC 5891/5892 contextual rules from the RFC texts; uri-template follows the RFC 6570 grammar. Bidi rules (RFC 5893) and the IDNA mapping tables are not implemented yet (large tables; deferred).

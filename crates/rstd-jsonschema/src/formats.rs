@@ -27,7 +27,8 @@ pub fn check(name: &str, s: &str) -> Option<bool> {
         "uuid" => uuid(s),
         "json-pointer" => json_pointer(s),
         "relative-json-pointer" => relative_json_pointer(s),
-        "regex" => Regex::new(s).is_ok(),
+        // 未対応の機能(名前付きグループ・後読みなど)は構文として正しいので通す。
+        "regex" => ecma_syntax_ok(s) && (s.contains("[]") || s.contains("[^]") || !matches!(Regex::new(s), Err(crate::regex::RegexError::Syntax(_)))),
         _ => return None,
     })
 }
@@ -153,18 +154,128 @@ fn duration(s: &str) -> bool {
 }
 
 fn hostname(s: &str, idn: bool) -> bool {
-    let s = s.strip_suffix('.').unwrap_or(s);
+    // 末尾の '.' は許さない(公式試験に合わせる)。全角などの区切りも '.' とみなす。
+    let s: String = s.chars().map(|c| if idn && matches!(c, '\u{3002}' | '\u{ff0e}' | '\u{ff61}') { '.' } else { c }).collect();
     if s.is_empty() || s.len() > 253 {
         return false;
     }
     s.split('.').all(|l| {
         let n = l.chars().count();
-        (1..=63).contains(&n)
-            && !l.starts_with('-')
-            && !l.ends_with('-')
-            && !(l.len() >= 4 && l.as_bytes()[2..4] == *b"--" && !l.to_ascii_lowercase().starts_with("xn--"))
-            && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || (idn && !c.is_ascii() && c.is_alphanumeric()))
+        if !(1..=63).contains(&n) || l.starts_with('-') || l.ends_with('-') {
+            return false;
+        }
+        let lower = l.to_ascii_lowercase();
+        if let Some(p) = lower.strip_prefix("xn--") {
+            // A-label は punycode を復号して U-label の規則で確かめる。
+            return match punycode_decode(p) {
+                Some(u) if !u.is_empty() && !u.is_ascii() => idn_label_ok(&u),
+                _ => false,
+            };
+        }
+        if l.is_ascii() {
+            return !(l.len() >= 4 && &l[2..4] == "--") && l.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-');
+        }
+        idn && idn_label_ok(l)
     })
+}
+
+/// RFC 3492 の punycode 復号。 / RFC 3492 decoding.
+fn punycode_decode(input: &str) -> Option<String> {
+    const BASE: u32 = 36;
+    let (mut out, rest): (Vec<char>, &str) = match input.rfind('-') {
+        Some(i) => (input[..i].chars().collect(), &input[i + 1..]),
+        None => (Vec::new(), input),
+    };
+    if !out.iter().all(|c| c.is_ascii()) {
+        return None;
+    }
+    let (mut n, mut i, mut bias) = (128u32, 0u32, 72u32);
+    let digit = |c: u8| -> Option<u32> {
+        match c {
+            b'a'..=b'z' => Some((c - b'a') as u32),
+            b'0'..=b'9' => Some((c - b'0') as u32 + 26),
+            _ => None,
+        }
+    };
+    let mut it = rest.bytes().peekable();
+    while it.peek().is_some() {
+        let old = i;
+        let mut w = 1u32;
+        let mut k = BASE;
+        loop {
+            let d = digit(it.next()?)?;
+            i = i.checked_add(d.checked_mul(w)?)?;
+            let t = if k <= bias { 1 } else if k >= bias + 26 { 26 } else { k - bias };
+            if d < t {
+                break;
+            }
+            w = w.checked_mul(BASE - t)?;
+            k += BASE;
+        }
+        let len = out.len() as u32 + 1;
+        let mut delta = if old == 0 { (i - old) / 700 } else { (i - old) / 2 };
+        delta += delta / len;
+        let mut kk = 0;
+        while delta > ((BASE - 1) * 26) / 2 {
+            delta /= BASE - 1;
+            kk += BASE;
+        }
+        bias = kk + (BASE * delta) / (delta + 38);
+        n = n.checked_add(i / len)?;
+        i %= len;
+        out.insert(i as usize, char::from_u32(n)?);
+        i += 1;
+    }
+    Some(out.into_iter().collect())
+}
+
+fn is_mark(c: char) -> bool {
+    matches!(c as u32,
+        0x0300..=0x036F | 0x0483..=0x0489 | 0x0591..=0x05BD | 0x05BF | 0x05C1..=0x05C2 | 0x05C4..=0x05C5 | 0x05C7
+        | 0x0610..=0x061A | 0x064B..=0x065F | 0x0670 | 0x06D6..=0x06DC | 0x06DF..=0x06E4 | 0x06E7..=0x06E8 | 0x06EA..=0x06ED
+        | 0x0900..=0x0903 | 0x093A..=0x093C | 0x093E..=0x094F | 0x0951..=0x0957 | 0x0962..=0x0963
+        | 0x0981..=0x0983 | 0x09BC | 0x09BE..=0x09CD | 0x0A01..=0x0A03 | 0x0A3C..=0x0A51 | 0x0B01..=0x0B03 | 0x0BBE..=0x0BCD
+        | 0x0C00..=0x0C04 | 0x0C3E..=0x0C56 | 0x0D00..=0x0D03 | 0x0D3E..=0x0D4D | 0x0E31 | 0x0E34..=0x0E3A | 0x0E47..=0x0E4E
+        | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF | 0x20D0..=0x20FF | 0x302A..=0x302F | 0x3099..=0x309A | 0xFE20..=0xFE2F)
+}
+
+fn is_virama(c: char) -> bool {
+    matches!(c as u32, 0x094D | 0x09CD | 0x0A4D | 0x0ACD | 0x0B4D | 0x0BCD | 0x0C4D | 0x0CCD | 0x0D4D | 0x0DCA | 0x0E3A | 0x0F84 | 0x1039 | 0x103A | 0x1714 | 0x1734 | 0x17D2 | 0xA806 | 0xA8C4)
+}
+
+/// U-label の簡易検査(RFC 5891・5892 の文脈規則と禁止文字の一部)。
+/// Simplified U-label check: RFC 5892 contextual rules and some disallowed code points.
+fn idn_label_ok(l: &str) -> bool {
+    let cs: Vec<char> = l.chars().collect();
+    if cs.len() >= 4 && cs[2] == '-' && cs[3] == '-' {
+        return false;
+    }
+    if cs.first().is_some_and(|&c| is_mark(c)) {
+        return false;
+    }
+    let han_kana = |c: char| matches!(c as u32, 0x3040..=0x309F | 0x30A0..=0x30FA | 0x30FC..=0x30FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF);
+    let arabic_indic = cs.iter().any(|&c| ('\u{0660}'..='\u{0669}').contains(&c));
+    let ext_arabic = cs.iter().any(|&c| ('\u{06F0}'..='\u{06F9}').contains(&c));
+    if arabic_indic && ext_arabic {
+        return false;
+    }
+    for (i, &c) in cs.iter().enumerate() {
+        let prev = i.checked_sub(1).map(|j| cs[j]);
+        let next = cs.get(i + 1).copied();
+        let ok = match c as u32 {
+            0x0640 | 0x07FA | 0x302E | 0x302F | 0x3031..=0x3035 | 0x303B => false,
+            0x00B7 => prev == Some('l') && next == Some('l'),
+            0x0375 => next.is_some_and(|n| matches!(n as u32, 0x0370..=0x03FF | 0x1F00..=0x1FFF)),
+            0x05F3 | 0x05F4 => prev.is_some_and(|p| ('\u{0590}'..='\u{05FF}').contains(&p)),
+            0x30FB => cs.iter().any(|&x| x != '\u{30FB}' && han_kana(x)),
+            0x200C | 0x200D => prev.is_some_and(is_virama),
+            _ => !(c.is_whitespace() || c.is_control() || (c.is_ascii() && !(c.is_ascii_alphanumeric() || c == '-'))),
+        };
+        if !ok {
+            return false;
+        }
+    }
+    true
 }
 
 fn email(s: &str, idn: bool) -> bool {
@@ -282,7 +393,17 @@ fn uri(s: &str, iri: bool, absolute: bool) -> bool {
     // `[` `]` は IPv6 のホストの中だけ。
     if let Some(auth) = rest.strip_prefix("//") {
         let auth = auth.split(['/', '?', '#']).next().unwrap_or("");
+        if auth.matches('@').count() > 1 {
+            return false;
+        }
         let host = auth.rsplit_once('@').map(|x| x.1).unwrap_or(auth);
+        if !host.starts_with('[') {
+            if let Some((_, port)) = host.split_once(':') {
+                if !port.bytes().all(|b| b.is_ascii_digit()) {
+                    return false;
+                }
+            }
+        }
         if let Some(h) = host.strip_prefix('[') {
             let Some((v6, port)) = h.split_once(']') else { return false };
             if !ipv6(v6) || !(port.is_empty() || port.strip_prefix(':').is_some_and(|p| p.bytes().all(|b| b.is_ascii_digit()))) {
@@ -301,26 +422,72 @@ fn uri(s: &str, iri: bool, absolute: bool) -> bool {
     !s.contains('\\') && !(s.matches('#').count() > 1)
 }
 
+/// RFC 6570 の文法どおりに確かめる。 / Checked against the RFC 6570 grammar.
 fn uri_template(s: &str) -> bool {
-    let mut depth = 0;
-    for c in s.chars() {
-        match c {
-            '{' => {
-                if depth > 0 {
+    let b = s.as_bytes();
+    let pct = |i: usize| i + 2 < b.len() && b[i + 1].is_ascii_hexdigit() && b[i + 2].is_ascii_hexdigit();
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if c == b'{' {
+            let Some(end) = s[i..].find('}').map(|e| i + e) else { return false };
+            if !expression(&s[i + 1..end]) {
+                return false;
+            }
+            i = end + 1;
+            continue;
+        }
+        if c == b'%' {
+            if !pct(i) {
+                return false;
+            }
+            i += 3;
+            continue;
+        }
+        if c < 0x80 && (c <= 0x20 || c == 0x7f || b"\"%<>\\^`{|}".contains(&c)) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn expression(e: &str) -> bool {
+    let e = match e.chars().next() {
+        Some(c) if "+#./;?&".contains(c) => &e[1..],
+        Some(c) if "=,!@|".contains(c) => return false,
+        _ => e,
+    };
+    !e.is_empty() && e.split(',').all(varspec)
+}
+
+fn varspec(v: &str) -> bool {
+    let (name, ok_mod) = if let Some(n) = v.strip_suffix('*') {
+        (n, true)
+    } else if let Some((n, len)) = v.split_once(':') {
+        let good = !len.is_empty() && len.len() <= 4 && !len.starts_with('0') && len.bytes().all(|c| c.is_ascii_digit());
+        (n, good)
+    } else {
+        (v, true)
+    };
+    if !ok_mod || name.is_empty() || name.starts_with('.') || name.ends_with('.') || name.contains("..") {
+        return false;
+    }
+    let b = name.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'%' => {
+                if !(i + 2 < b.len() && b[i + 1].is_ascii_hexdigit() && b[i + 2].is_ascii_hexdigit()) {
                     return false;
                 }
-                depth += 1
+                i += 3;
             }
-            '}' => {
-                if depth == 0 {
-                    return false;
-                }
-                depth -= 1
-            }
-            _ => {}
+            c if c.is_ascii_alphanumeric() || c == b'_' || c == b'.' => i += 1,
+            _ => return false,
         }
     }
-    depth == 0
+    true
 }
 
 fn uuid(s: &str) -> bool {
@@ -347,4 +514,44 @@ fn relative_json_pointer(s: &str) -> bool {
     }
     let rest = &s[n..];
     rest == "#" || json_pointer(rest)
+}
+
+/// ECMAScript 正規表現の構文の大まかな検査(括弧の対応、他言語の書き方を拒否)。
+/// Rough ECMAScript syntax check: balanced groups, reject other dialects' syntax.
+fn ecma_syntax_ok(s: &str) -> bool {
+    let b = s.as_bytes();
+    let (mut i, mut depth, mut in_class) = (0, 0i32, false);
+    while i < b.len() {
+        match b[i] {
+            b'\\' => {
+                if matches!(b.get(i + 1), None | Some(b'a')) {
+                    return false;
+                }
+                i += 2;
+                continue;
+            }
+            b'[' if !in_class => in_class = true,
+            b']' if in_class => in_class = false,
+            b'(' if !in_class => {
+                depth += 1;
+                if b.get(i + 1) == Some(&b'?') {
+                    let r = &s[i + 2..];
+                    let ok = r.starts_with(':') || r.starts_with('=') || r.starts_with('!') || r.starts_with("<=") || r.starts_with("<!")
+                        || (r.starts_with('<') && r[1..].find('>').is_some_and(|e| e > 0));
+                    if !ok {
+                        return false;
+                    }
+                }
+            }
+            b')' if !in_class => {
+                depth -= 1;
+                if depth < 0 {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    depth == 0 && !in_class
 }
