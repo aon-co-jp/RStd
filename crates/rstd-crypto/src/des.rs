@@ -125,6 +125,18 @@ pub fn des_ede3_cbc_decrypt(key: &[u8], iv: &[u8; 8], data: &mut [u8]) {
     }
 }
 
+/// Single-DES CBC decryption in place (PBES1 key files only; DES is broken).
+pub fn des_cbc_decrypt(key: &[u8; 8], iv: &[u8; 8], data: &mut [u8]) {
+    assert!(data.len() % 8 == 0);
+    let k = Des::new(key);
+    let mut prev = u64::from_be_bytes(*iv);
+    for chunk in data.chunks_mut(8) {
+        let c = u64::from_be_bytes(chunk.try_into().unwrap());
+        chunk.copy_from_slice(&(k.crypt(c, true) ^ prev).to_be_bytes());
+        prev = c;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

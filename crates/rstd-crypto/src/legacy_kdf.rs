@@ -83,6 +83,71 @@ pub fn hmac_sha1(key: &[u8], data: &[u8]) -> [u8; 20] {
     outer.finalize()
 }
 
+/// PBKDF1 (RFC 8018 section 5.1) with MD5 or SHA-1, for PBES1 key files.
+pub fn pbkdf1(sha1: bool, pass: &[u8], salt: &[u8], iterations: u32) -> Vec<u8> {
+    let h = |d: &[u8]| -> Vec<u8> {
+        if sha1 {
+            let mut s = Sha1::new();
+            s.update(d);
+            s.finalize().to_vec()
+        } else {
+            md5(d).to_vec()
+        }
+    };
+    let mut t = h(&[pass, salt].concat());
+    for _ in 1..iterations {
+        t = h(&t);
+    }
+    t
+}
+
+/// PKCS#12 key derivation (RFC 7292 appendix B.2) with SHA-1. `id` is 1
+/// for key material, 2 for an IV. The password is encoded as a big-endian
+/// UTF-16 string with a terminating zero, as the RFC requires.
+pub fn pkcs12_kdf_sha1(pass: &str, salt: &[u8], iterations: u32, id: u8, out: &mut [u8]) {
+    const V: usize = 64;
+    let mut p: Vec<u8> = pass.encode_utf16().flat_map(|c| c.to_be_bytes()).collect();
+    p.extend_from_slice(&[0, 0]);
+    let fill = |src: &[u8]| -> Vec<u8> {
+        if src.is_empty() {
+            return Vec::new();
+        }
+        let n = V * src.len().div_ceil(V);
+        (0..n).map(|i| src[i % src.len()]).collect()
+    };
+    let mut i_buf = fill(salt);
+    i_buf.extend(fill(&p));
+    let d = [id; V];
+    let mut pos = 0;
+    while pos < out.len() {
+        let mut s = Sha1::new();
+        s.update(&d);
+        s.update(&i_buf);
+        let mut a = s.finalize();
+        for _ in 1..iterations {
+            let mut s = Sha1::new();
+            s.update(&a);
+            a = s.finalize();
+        }
+        let n = (out.len() - pos).min(20);
+        out[pos..pos + n].copy_from_slice(&a[..n]);
+        pos += n;
+        if pos >= out.len() {
+            break;
+        }
+        // I_j = (I_j + B + 1) mod 2^(8v) for each v-byte block of I.
+        let b: Vec<u8> = (0..V).map(|k| a[k % 20]).collect();
+        for chunk in i_buf.chunks_mut(V) {
+            let mut carry = 1u16;
+            for k in (0..V).rev() {
+                let v = chunk[k] as u16 + b[k] as u16 + carry;
+                chunk[k] = v as u8;
+                carry = v >> 8;
+            }
+        }
+    }
+}
+
 /// PRF for [`pbkdf2`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pbkdf2Prf {

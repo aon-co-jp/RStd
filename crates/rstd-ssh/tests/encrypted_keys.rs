@@ -44,7 +44,7 @@ fn legacy_pem_aes_cbc() {
 #[test]
 fn pkcs8_pbes2() {
     // openssl pkcs8 -topk8: PBKDF2 HMAC-SHA256 / AES-256-CBC, HMAC-SHA1 / AES-128-CBC, and Ed25519
-    for n in ["p8_rsa_sha256", "p8_rsa_sha1", "p8_ed25519", "p8_rsa_des3", "p8_rsa_aes192", "p8_rsa_scrypt"] {
+    for n in ["p8_rsa_sha256", "p8_rsa_sha1", "p8_ed25519", "p8_rsa_des3", "p8_rsa_aes192", "p8_rsa_scrypt", "p8_v1_md5des", "p8_v1_sha1des", "p8_v1_sha13des"] {
         check(n);
     }
 }
