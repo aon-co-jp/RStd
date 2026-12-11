@@ -223,7 +223,9 @@ impl PrivateKey {
     /// - PKCS#8 `PRIVATE KEY` (RSA or Ed25519) and `ENCRYPTED PRIVATE KEY`
     ///   (PBES2: PBKDF2 with HMAC-SHA256 or HMAC-SHA1, AES-128/256-CBC).
     ///
-    /// Other ciphers (DES-EDE3-CBC, AES-192, scrypt, PBES1) return
+    /// Also AES-192-CBC and DES-EDE3-CBC (old `openssl -des3` files) in both
+    /// PEM forms, and scrypt (RFC 7914, up to 256 MiB) in PKCS#8.
+    /// Other ciphers (for example BF-CBC) and PBES1 return
     /// [`Error::Unsupported`]; a wrong passphrase returns a protocol error
     /// that never contains the passphrase.
     pub fn from_openssh_with_passphrase(text: &str, passphrase: Option<&str>) -> Result<Self> {
@@ -369,31 +371,59 @@ fn decrypt_legacy_pem(headers: &[(String, String)], der: Vec<u8>, passphrase: Op
         return Ok(der);
     };
     let (alg, iv_hex) = dek.split_once(',').ok_or_else(|| Error::Protocol("bad DEK-Info".into()))?;
-    let klen = match alg {
-        "AES-128-CBC" => 16,
-        "AES-256-CBC" => 32,
+    let cbc = match alg {
+        "AES-128-CBC" => Cbc::Aes(16),
+        "AES-192-CBC" => Cbc::Aes(24),
+        "AES-256-CBC" => Cbc::Aes(32),
+        "DES-EDE3-CBC" => Cbc::Des3,
         other => return Err(Error::Unsupported(format!("PEM encryption {other} (re-encrypt with ssh-keygen -p)"))),
     };
     let pass = passphrase.ok_or_else(|| Error::Unsupported("encrypted private key: a passphrase is required".into()))?;
-    let iv = hex_decode(iv_hex).filter(|v| v.len() == 16).ok_or_else(|| Error::Protocol("bad DEK-Info IV".into()))?;
-    let iv: [u8; 16] = iv.try_into().unwrap();
-    let mut key = vec![0u8; klen];
+    let iv = hex_decode(iv_hex).filter(|v| v.len() == cbc.block()).ok_or_else(|| Error::Protocol("bad DEK-Info IV".into()))?;
+    let mut key = vec![0u8; cbc.key_len()];
     rstd_crypto::evp_bytes_to_key_md5(pass.as_bytes(), &iv[..8], &mut key);
-    let out = cbc_unpad(&key, &iv, der);
+    let out = cbc_unpad(cbc, &key, &iv, der);
     for b in key.iter_mut() {
         *b = 0;
     }
     out
 }
 
-/// AES-CBC decrypt and strip PKCS#7 padding.
-fn cbc_unpad(key: &[u8], iv: &[u8; 16], mut data: Vec<u8>) -> Result<Vec<u8>> {
-    if data.is_empty() || data.len() % 16 != 0 {
+/// CBC ciphers used by encrypted PEM / PKCS#8 key files.
+#[derive(Clone, Copy)]
+enum Cbc {
+    Aes(usize),
+    /// Triple-DES (deprecated; read-only support for old key files).
+    Des3,
+}
+
+impl Cbc {
+    fn block(self) -> usize {
+        match self {
+            Cbc::Aes(_) => 16,
+            Cbc::Des3 => 8,
+        }
+    }
+    fn key_len(self) -> usize {
+        match self {
+            Cbc::Aes(k) => k,
+            Cbc::Des3 => 24,
+        }
+    }
+}
+
+/// CBC decrypt and strip PKCS#7 padding.
+fn cbc_unpad(cbc: Cbc, key: &[u8], iv: &[u8], mut data: Vec<u8>) -> Result<Vec<u8>> {
+    let bs = cbc.block();
+    if data.is_empty() || data.len() % bs != 0 {
         return proto("encrypted private key is not a whole number of blocks");
     }
-    rstd_crypto::aes_cbc_decrypt(key, iv, &mut data);
+    match cbc {
+        Cbc::Aes(_) => rstd_crypto::aes_cbc_decrypt(key, iv.try_into().unwrap(), &mut data),
+        Cbc::Des3 => rstd_crypto::des_ede3_cbc_decrypt(key, iv.try_into().unwrap(), &mut data),
+    }
     let n = *data.last().unwrap() as usize;
-    if n == 0 || n > 16 || data[data.len() - n..].iter().any(|&b| b as usize != n) {
+    if n == 0 || n > bs || data[data.len() - n..].iter().any(|&b| b as usize != n) {
         return proto("wrong passphrase (bad padding)");
     }
     data.truncate(data.len() - n);
@@ -452,10 +482,16 @@ mod pkcs8 {
     pub(super) const ED25519: &[u8] = &[0x2b, 0x65, 0x70];
     const PBES2: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x05, 0x0d];
     const PBKDF2: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x05, 0x0c];
+    /// 1.3.6.1.4.1.11591.4.11 (RFC 7914 section 7)
+    const SCRYPT: &[u8] = &[0x2b, 0x06, 0x01, 0x04, 0x01, 0xda, 0x47, 0x04, 0x0b];
+    /// scrypt memory cap (128 * r * N bytes).
+    const SCRYPT_MAX_MEM: usize = 256 << 20;
     const HMAC_SHA1: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x02, 0x07];
     const HMAC_SHA256: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x02, 0x09];
     const AES128_CBC: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x01, 0x02];
+    const AES192_CBC: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x01, 0x16];
     const AES256_CBC: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x01, 0x2a];
+    const DES_EDE3_CBC: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x03, 0x07];
 
     fn uint(b: &[u8]) -> Result<u32> {
         if b.is_empty() || b.len() > 5 || (b.len() == 5 && b[0] != 0) {
@@ -476,37 +512,59 @@ mod pkcs8 {
         let mut params = Der::new(alg.take(0x30)?);
         let mut kdf = Der::new(params.take(0x30)?);
         let mut enc = Der::new(params.take(0x30)?);
-        if kdf.take(0x06)? != PBKDF2 {
-            return Err(Error::Unsupported("PKCS#8 key derivation other than PBKDF2 (for example scrypt)".into()));
+        enum Kdf {
+            Pbkdf2 { salt: Vec<u8>, iterations: u32, prf: rstd_crypto::Pbkdf2Prf },
+            Scrypt { salt: Vec<u8>, n: u64, r: u32, p: u32 },
         }
+        let kdf_oid = kdf.take(0x06)?;
         let mut kp = Der::new(kdf.take(0x30)?);
-        let salt = kp.take(0x04)?;
-        let iterations = uint(kp.take(0x02)?)?;
-        if iterations == 0 || iterations > 10_000_000 {
-            return Err(Error::Protocol("unreasonable PBKDF2 iteration count".into()));
-        }
-        if kp.peek() == Some(0x02) {
-            kp.take(0x02)?; // keyLength (optional)
-        }
-        let prf = if kp.is_empty() {
-            rstd_crypto::Pbkdf2Prf::HmacSha1
-        } else {
-            let mut a = Der::new(kp.take(0x30)?);
-            match a.take(0x06)? {
-                HMAC_SHA256 => rstd_crypto::Pbkdf2Prf::HmacSha256,
-                HMAC_SHA1 => rstd_crypto::Pbkdf2Prf::HmacSha1,
-                _ => return Err(Error::Unsupported("PBKDF2 PRF other than HMAC-SHA256/SHA1".into())),
+        let kdf = if kdf_oid == PBKDF2 {
+            let salt = kp.take(0x04)?.to_vec();
+            let iterations = uint(kp.take(0x02)?)?;
+            if iterations == 0 || iterations > 10_000_000 {
+                return Err(Error::Protocol("unreasonable PBKDF2 iteration count".into()));
             }
+            if kp.peek() == Some(0x02) {
+                kp.take(0x02)?; // keyLength (optional)
+            }
+            let prf = if kp.is_empty() {
+                rstd_crypto::Pbkdf2Prf::HmacSha1
+            } else {
+                let mut a = Der::new(kp.take(0x30)?);
+                match a.take(0x06)? {
+                    HMAC_SHA256 => rstd_crypto::Pbkdf2Prf::HmacSha256,
+                    HMAC_SHA1 => rstd_crypto::Pbkdf2Prf::HmacSha1,
+                    _ => return Err(Error::Unsupported("PBKDF2 PRF other than HMAC-SHA256/SHA1".into())),
+                }
+            };
+            Kdf::Pbkdf2 { salt, iterations, prf }
+        } else if kdf_oid == SCRYPT {
+            let salt = kp.take(0x04)?.to_vec();
+            let n = uint(kp.take(0x02)?)? as u64;
+            let r = uint(kp.take(0x02)?)?;
+            let p = uint(kp.take(0x02)?)?;
+            Kdf::Scrypt { salt, n, r, p }
+        } else {
+            return Err(Error::Unsupported("PKCS#8 key derivation other than PBKDF2 and scrypt".into()));
         };
-        let klen = match enc.take(0x06)? {
-            AES128_CBC => 16,
-            AES256_CBC => 32,
-            _ => return Err(Error::Unsupported("PKCS#8 cipher other than AES-128/256-CBC".into())),
+        let cbc = match enc.take(0x06)? {
+            AES128_CBC => super::Cbc::Aes(16),
+            AES192_CBC => super::Cbc::Aes(24),
+            AES256_CBC => super::Cbc::Aes(32),
+            DES_EDE3_CBC => super::Cbc::Des3,
+            _ => return Err(Error::Unsupported("PKCS#8 cipher other than AES-CBC and DES-EDE3-CBC".into())),
         };
-        let iv: [u8; 16] = enc.take(0x04)?.try_into().map_err(|_| Error::Protocol("bad CBC IV".into()))?;
-        let mut key = vec![0u8; klen];
-        rstd_crypto::pbkdf2(prf, pass, salt, iterations, &mut key);
-        let out = super::cbc_unpad(&key, &iv, data.to_vec());
+        let iv = enc.take(0x04)?;
+        if iv.len() != cbc.block() {
+            return Err(Error::Protocol("bad CBC IV".into()));
+        }
+        let mut key = vec![0u8; cbc.key_len()];
+        match kdf {
+            Kdf::Pbkdf2 { salt, iterations, prf } => rstd_crypto::pbkdf2(prf, pass, &salt, iterations, &mut key),
+            Kdf::Scrypt { salt, n, r, p } => rstd_crypto::scrypt(pass, &salt, n, r, p, SCRYPT_MAX_MEM, &mut key)
+                .ok_or_else(|| Error::Unsupported(format!("scrypt parameters N={n} r={r} p={p} are invalid or need more than 256 MiB")))?,
+        }
+        let out = super::cbc_unpad(cbc, &key, iv, data.to_vec());
         for b in key.iter_mut() {
             *b = 0;
         }

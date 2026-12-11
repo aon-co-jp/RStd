@@ -6,7 +6,7 @@ fn h(s: &str) -> Vec<u8> {
 
 #[test]
 fn aes_decrypt_fips197() {
-    for (key, ct) in [("000102030405060708090a0b0c0d0e0f", "69c4e0d86a7b0430d8cdb78070b4c55a"), ("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f", "8ea2b7ca516745bfeafc49904b496089")] {
+    for (key, ct) in [("000102030405060708090a0b0c0d0e0f", "69c4e0d86a7b0430d8cdb78070b4c55a"), ("000102030405060708090a0b0c0d0e0f1011121314151617", "dda97ca4864cdfe06eaf70a0ec0d7191"), ("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f", "8ea2b7ca516745bfeafc49904b496089")] {
         let aes = Aes::new(&h(key));
         let mut b: [u8; 16] = h(ct).try_into().unwrap();
         aes.decrypt_block(&mut b);
@@ -66,4 +66,13 @@ fn evp_bytes_to_key_matches_openssl() {
     let mut k = [0u8; 48];
     evp_bytes_to_key_md5(b"password", &h("0102030405060708"), &mut k);
     assert_eq!(k.to_vec(), h("e7b0971e52ca5cc8d0539fb3412f6316f7ba2e6ee293d9f3457b99436b51ce028d450e2ed75a84a923d4eac9fe49226b"));
+}
+
+#[test]
+fn des_ede3_cbc_matches_openssl() {
+    // printf 'sixteen byte msg' | openssl enc -des-ede3-cbc -nopad -K 0123456789abcdeffedcba987654321089abcdef01234567 -iv 1122334455667788 | xxd -p
+    let mut c = h("556267373800ff5eb98bbee6b9fbf69b");
+    let iv: [u8; 8] = h("1122334455667788").try_into().unwrap();
+    des_ede3_cbc_decrypt(&h("0123456789abcdeffedcba987654321089abcdef01234567"), &iv, &mut c);
+    assert_eq!(c, b"sixteen byte msg");
 }
