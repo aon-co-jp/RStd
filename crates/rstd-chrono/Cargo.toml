@@ -1,0 +1,26 @@
+[package]
+name = "rstd-chrono"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+license = "MIT OR Apache-2.0"
+description = "chrono 0.4-compatible dates and times on std only (RStd)."
+
+[lib]
+name = "chrono"
+
+[features]
+# Accepted so `features = [...]` lines written for chrono keep compiling.
+default = ["clock", "std"]
+std = []
+clock = []
+alloc = []
+now = []
+oldtime = []
+wasmbind = []
+
+[dependencies]
+
+[dev-dependencies]
+# Used only by tests to compare output against the reference implementation.
+chrono_ref = { package = "chrono", version = "=0.4.45", default-features = false, features = ["clock", "std"] }
