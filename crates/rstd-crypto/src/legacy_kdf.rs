@@ -62,7 +62,9 @@ pub fn evp_bytes_to_key_md5(pass: &[u8], salt: &[u8], out: &mut [u8]) {
     }
 }
 
-fn hmac_sha1(key: &[u8], data: &[u8]) -> [u8; 20] {
+/// HMAC-SHA1 (RFC 2104). Only for formats that require it, such as
+/// hashed OpenSSH known_hosts entries and PBKDF2-HMAC-SHA1.
+pub fn hmac_sha1(key: &[u8], data: &[u8]) -> [u8; 20] {
     let mut k = [0u8; 64];
     if key.len() > 64 {
         let mut h = Sha1::new();
@@ -127,6 +129,11 @@ mod tests {
         assert_eq!(hex(&md5(b"")), "d41d8cd98f00b204e9800998ecf8427e");
         assert_eq!(hex(&md5(b"abc")), "900150983cd24fb0d6963f7d28e17f72");
         assert_eq!(hex(&md5(b"12345678901234567890123456789012345678901234567890123456789012345678901234567890")), "57edf4a22be3c955ac49da2e2107b67a");
+    }
+    #[test]
+    fn hmac_sha1_rfc2202() {
+        assert_eq!(hex(&hmac_sha1(&[0x0b; 20], b"Hi There")), "b617318655057264e28bc0b6fb378c8ef146be00");
+        assert_eq!(hex(&hmac_sha1(b"Jefe", b"what do ya want for nothing?")), "effcdf6ae5eb2fa2d27416d5f184df9c259a7c79");
     }
     #[test]
     fn pbkdf2_vectors() {

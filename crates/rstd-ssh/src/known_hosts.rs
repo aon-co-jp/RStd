@@ -1,6 +1,9 @@
 //! OpenSSH `known_hosts` lookup. Unknown hosts are rejected (no
 //! trust-on-first-use); a different key for a known host is a hard error.
-//! Hashed entries (`|1|...`, HMAC-SHA1) are not supported and are skipped.
+//! Host fields may be hashed (`|1|salt|hash`, HMAC-SHA1 as written by
+//! `HashKnownHosts yes` / `ssh-keygen -H`), comma lists, wildcards (`*`, `?`)
+//! and negations (`!pattern`), as in sshd(8) "SSH_KNOWN_HOSTS FILE FORMAT".
+//! `@cert-authority` lines are skipped.
 
 use crate::keys::PublicKey;
 use crate::wire::{Error, Result};
@@ -38,9 +41,6 @@ impl KnownHosts {
                 }
                 first = f.next().unwrap_or("");
             }
-            if first.starts_with('|') {
-                continue;
-            }
             let (Some(alg), Some(b64)) = (f.next(), f.next()) else { continue };
             entries.push((revoked, first.split(',').map(str::to_string).collect(), format!("{alg} {b64}")));
         }
@@ -63,7 +63,7 @@ impl KnownHosts {
         let mut seen_other = false;
         for (revoked, hosts, k) in &self.entries {
             let parsed = PublicKey::from_openssh(k).ok();
-            if *revoked || !hosts.iter().any(|h| h == &pat) {
+            if *revoked || !host_matches(hosts, &pat) {
                 continue;
             }
             match parsed {
@@ -78,4 +78,58 @@ impl KnownHosts {
             Err(Error::UnknownHostKey { fingerprint: key.fingerprint() })
         }
     }
+}
+
+/// Does a known_hosts host field (already split on commas) match `pat`?
+/// A matching negated pattern excludes the line even if another pattern matches.
+fn host_matches(fields: &[String], pat: &str) -> bool {
+    let pat_lc = pat.to_ascii_lowercase();
+    let mut hit = false;
+    for f in fields {
+        if let Some(h) = f.strip_prefix("|1|") {
+            if hashed_matches(h, pat) {
+                hit = true;
+            }
+        } else if let Some(neg) = f.strip_prefix('!') {
+            if glob(&neg.to_ascii_lowercase(), &pat_lc) {
+                return false;
+            }
+        } else if glob(&f.to_ascii_lowercase(), &pat_lc) {
+            hit = true;
+        }
+    }
+    hit
+}
+
+/// `salt_b64|hash_b64`: hash = HMAC-SHA1(salt, host pattern).
+fn hashed_matches(h: &str, pat: &str) -> bool {
+    let Some((salt, hash)) = h.split_once('|') else { return false };
+    let (Some(salt), Some(hash)) = (rstd_crypto::b64_decode(salt), rstd_crypto::b64_decode(hash)) else { return false };
+    salt.len() == 20 && rstd_crypto::ct_eq(&rstd_crypto::hmac_sha1(&salt, pat.as_bytes()), &hash)
+}
+
+/// `*` matches any run, `?` one character (no backtracking blow-up: iterative).
+fn glob(p: &str, s: &str) -> bool {
+    let (p, s) = (p.as_bytes(), s.as_bytes());
+    let (mut pi, mut si, mut star, mut mark) = (0, 0, None, 0);
+    while si < s.len() {
+        if pi < p.len() && (p[pi] == b'?' || p[pi] == s[si]) {
+            pi += 1;
+            si += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star = Some(pi);
+            mark = si;
+            pi += 1;
+        } else if let Some(st) = star {
+            pi = st + 1;
+            mark += 1;
+            si = mark;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
 }

@@ -106,10 +106,10 @@ pub struct Aes {
 }
 
 impl Aes {
-    /// Key of 16 (AES-128) or 32 (AES-256) bytes.
+    /// Key of 16 (AES-128), 24 (AES-192) or 32 (AES-256) bytes.
     pub fn new(key: &[u8]) -> Self {
         let nk = key.len() / 4;
-        assert!(key.len() == 16 || key.len() == 32, "AES key must be 16 or 32 bytes");
+        assert!(matches!(key.len(), 16 | 24 | 32), "AES key must be 16, 24 or 32 bytes");
         let nr = nk + 6;
         let total = 4 * (nr + 1);
         let mut w: Vec<[u8; 4]> = key.chunks(4).map(|c| [c[0], c[1], c[2], c[3]]).collect();
