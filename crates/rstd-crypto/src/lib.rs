@@ -549,7 +549,34 @@ pub fn os_random(buf: &mut [u8]) {
             assert!(st == 0, "BCryptGenRandom failed: {st:#x}");
         }
     }
-    #[cfg(unix)]
+    // Linux/Android: the getrandom(2) system call needs no file descriptor, so it
+    // keeps working when the process has run out of them.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        extern "C" {
+            fn getrandom(buf: *mut u8, len: usize, flags: u32) -> isize;
+        }
+        let mut done = 0;
+        while done < buf.len() {
+            // SAFETY: the pointer and length describe the unfilled tail of `buf`.
+            let n = unsafe { getrandom(buf[done..].as_mut_ptr(), buf.len() - done, 0) };
+            if n > 0 {
+                done += n as usize;
+                continue;
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            // ENOSYS on very old kernels: fall back to the device file.
+            use std::io::Read;
+            std::fs::File::open("/dev/urandom")
+                .and_then(|mut f| f.read_exact(&mut buf[done..]))
+                .expect("reading /dev/urandom failed");
+            return;
+        }
+    }
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
     {
         use std::io::Read;
         std::fs::File::open("/dev/urandom")

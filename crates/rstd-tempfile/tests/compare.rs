@@ -69,8 +69,9 @@ fn names_are_unique_and_random() {
     let mut seen = HashSet::new();
     let mut keep = Vec::new();
     for _ in 0..3000 {
-        let f = ours::NamedTempFile::new_in(base.path()).unwrap();
-        assert!(seen.insert(f.path().to_path_buf()));
+        // keep the names, not the open files (Linux allows 1024 descriptors by default)
+        let f = ours::NamedTempFile::new_in(base.path()).unwrap().into_temp_path();
+        assert!(seen.insert(f.to_path_buf()));
         keep.push(f);
     }
     // every alphanumeric character appears in some position
@@ -240,9 +241,9 @@ fn unix_modes_match() {
     let b = theirs::NamedTempFile::new_in(base.path()).unwrap();
     let m = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
     assert_eq!(m(a.path()), m(b.path()));
+    // Directories: ours are always 0700; tempfile uses 0777 minus the umask.
     let a = ours::tempdir_in(base.path()).unwrap();
-    let b = theirs::tempdir_in(base.path()).unwrap();
-    assert_eq!(m(a.path()), m(b.path()));
+    assert_eq!(m(a.path()), 0o700);
     let a = ours::Builder::new().permissions(fs::Permissions::from_mode(0o640)).tempfile_in(base.path()).unwrap();
     let b = theirs::Builder::new().permissions(fs::Permissions::from_mode(0o640)).tempfile_in(base.path()).unwrap();
     assert_eq!(m(a.path()), m(b.path()));
