@@ -53,6 +53,9 @@ impl TimeZone for Local {
             }
         }
         fits.sort();
+        // chrono lists the smaller offset first on Unix and the earlier instant first on Windows.
+        #[cfg(not(windows))]
+        fits.sort_by_key(|f| f.1);
         let fo = |o: i32| FixedOffset::east_opt(o).unwrap();
         match fits.len() {
             0 => MappedLocalTime::None,
