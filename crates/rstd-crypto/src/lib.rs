@@ -27,8 +27,8 @@ mod legacy_kdf;
 mod des;
 mod scrypt;
 pub use scrypt::scrypt;
-pub use des::des_ede3_cbc_decrypt;
-pub use legacy_kdf::{evp_bytes_to_key_md5, hmac_sha1, md5, pbkdf2, Pbkdf2Prf};
+pub use des::{des_cbc_decrypt, des_ede3_cbc_decrypt};
+pub use legacy_kdf::{evp_bytes_to_key_md5, hmac_sha1, md5, pbkdf1, pkcs12_kdf_sha1, pbkdf2, Pbkdf2Prf};
 pub use openssh_chacha::OpenSshChaCha;
 pub use sha512::{HmacSha512, Sha384, Sha512, Sha512_224, Sha512_256};
 

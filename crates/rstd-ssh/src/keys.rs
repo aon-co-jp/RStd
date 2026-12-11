@@ -225,7 +225,8 @@ impl PrivateKey {
     ///
     /// Also AES-192-CBC and DES-EDE3-CBC (old `openssl -des3` files) in both
     /// PEM forms, and scrypt (RFC 7914, up to 256 MiB) in PKCS#8.
-    /// Other ciphers (for example BF-CBC) and PBES1 return
+    /// PKCS#8 PBES1 (MD5/SHA-1 with DES) and PKCS#12 SHA-1 with 3DES are
+    /// read too. Other ciphers (for example BF-CBC, RC2) return
     /// [`Error::Unsupported`]; a wrong passphrase returns a protocol error
     /// that never contains the passphrase.
     pub fn from_openssh_with_passphrase(text: &str, passphrase: Option<&str>) -> Result<Self> {
@@ -395,19 +396,22 @@ enum Cbc {
     Aes(usize),
     /// Triple-DES (deprecated; read-only support for old key files).
     Des3,
+    /// Single DES (broken; only PBES1 key files).
+    Des,
 }
 
 impl Cbc {
     fn block(self) -> usize {
         match self {
             Cbc::Aes(_) => 16,
-            Cbc::Des3 => 8,
+            Cbc::Des3 | Cbc::Des => 8,
         }
     }
     fn key_len(self) -> usize {
         match self {
             Cbc::Aes(k) => k,
             Cbc::Des3 => 24,
+            Cbc::Des => 8,
         }
     }
 }
@@ -421,6 +425,7 @@ fn cbc_unpad(cbc: Cbc, key: &[u8], iv: &[u8], mut data: Vec<u8>) -> Result<Vec<u
     match cbc {
         Cbc::Aes(_) => rstd_crypto::aes_cbc_decrypt(key, iv.try_into().unwrap(), &mut data),
         Cbc::Des3 => rstd_crypto::des_ede3_cbc_decrypt(key, iv.try_into().unwrap(), &mut data),
+        Cbc::Des => rstd_crypto::des_cbc_decrypt(key.try_into().unwrap(), iv.try_into().unwrap(), &mut data),
     }
     let n = *data.last().unwrap() as usize;
     if n == 0 || n > bs || data[data.len() - n..].iter().any(|&b| b as usize != n) {
@@ -493,6 +498,51 @@ mod pkcs8 {
     const AES256_CBC: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x01, 0x2a];
     const DES_EDE3_CBC: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x03, 0x07];
 
+    const PBE_MD5_DES: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x05, 0x03];
+    const PBE_SHA1_DES: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x05, 0x0a];
+    const PBE_SHA1_3DES: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x0c, 0x01, 0x03];
+
+    #[derive(Clone, Copy)]
+    enum Pbes1 {
+        Md5Des,
+        Sha1Des,
+        Pkcs12Sha13Des,
+    }
+
+    fn pbes1_scheme(oid: &[u8]) -> Option<Pbes1> {
+        match oid {
+            PBE_MD5_DES => Some(Pbes1::Md5Des),
+            PBE_SHA1_DES => Some(Pbes1::Sha1Des),
+            PBE_SHA1_3DES => Some(Pbes1::Pkcs12Sha13Des),
+            _ => None,
+        }
+    }
+
+    /// PBES1 (RFC 8018 section 6.1, PBKDF1 + single DES) and the PKCS#12
+    /// scheme pbeWithSHAAnd3-KeyTripleDES-CBC (RFC 7292 appendix C), the
+    /// defaults of `openssl pkcs8 -topk8` before OpenSSL 1.1.0 and of `-v1`.
+    fn pbes1_decrypt(scheme: Pbes1, pass: &[u8], salt: &[u8], iterations: u32, data: &[u8]) -> Result<Vec<u8>> {
+        match scheme {
+            Pbes1::Md5Des | Pbes1::Sha1Des => {
+                let mut dk = rstd_crypto::pbkdf1(matches!(scheme, Pbes1::Sha1Des), pass, salt, iterations);
+                let (key, iv): ([u8; 8], [u8; 8]) = (dk[..8].try_into().unwrap(), dk[8..16].try_into().unwrap());
+                let out = super::cbc_unpad(super::Cbc::Des, &key, &iv, data.to_vec());
+                dk.iter_mut().for_each(|b| *b = 0);
+                out
+            }
+            Pbes1::Pkcs12Sha13Des => {
+                let pass = std::str::from_utf8(pass).map_err(|_| Error::Protocol("passphrase is not UTF-8".into()))?;
+                let mut key = [0u8; 24];
+                let mut iv = [0u8; 8];
+                rstd_crypto::pkcs12_kdf_sha1(pass, salt, iterations, 1, &mut key);
+                rstd_crypto::pkcs12_kdf_sha1(pass, salt, iterations, 2, &mut iv);
+                let out = super::cbc_unpad(super::Cbc::Des3, &key, &iv, data.to_vec());
+                key.iter_mut().for_each(|b| *b = 0);
+                out
+            }
+        }
+    }
+
     fn uint(b: &[u8]) -> Result<u32> {
         if b.is_empty() || b.len() > 5 || (b.len() == 5 && b[0] != 0) {
             return Err(Error::Unsupported("PBKDF2 parameter out of range".into()));
@@ -506,8 +556,19 @@ mod pkcs8 {
         let mut epki = Der::new(top.take(0x30)?);
         let mut alg = Der::new(epki.take(0x30)?);
         let data = epki.take(0x04)?;
-        if alg.take(0x06)? != PBES2 {
-            return Err(Error::Unsupported("PKCS#8 encryption other than PBES2 (re-encrypt with ssh-keygen -p)".into()));
+        let alg_oid = alg.take(0x06)?;
+        if let Some(scheme) = pbes1_scheme(alg_oid) {
+            // PBES1 / PKCS#12 PBE: params are SEQUENCE { salt, iterations }.
+            let mut p = Der::new(alg.take(0x30)?);
+            let salt = p.take(0x04)?;
+            let iterations = uint(p.take(0x02)?)?;
+            if iterations == 0 || iterations > 10_000_000 {
+                return Err(Error::Protocol("unreasonable PBE iteration count".into()));
+            }
+            return pbes1_decrypt(scheme, pass, salt, iterations, data);
+        }
+        if alg_oid != PBES2 {
+            return Err(Error::Unsupported("PKCS#8 encryption scheme not supported (re-encrypt with ssh-keygen -p)".into()));
         }
         let mut params = Der::new(alg.take(0x30)?);
         let mut kdf = Der::new(params.take(0x30)?);
