@@ -3,7 +3,8 @@
 //! Host fields may be hashed (`|1|salt|hash`, HMAC-SHA1 as written by
 //! `HashKnownHosts yes` / `ssh-keygen -H`), comma lists, wildcards (`*`, `?`)
 //! and negations (`!pattern`), as in sshd(8) "SSH_KNOWN_HOSTS FILE FORMAT".
-//! `@cert-authority` lines are skipped.
+//! `@cert-authority` lines trust host certificates signed by that CA
+//! (see [`KnownHosts::verify_cert`]).
 
 use crate::keys::PublicKey;
 use crate::wire::{Error, Result};
@@ -11,6 +12,7 @@ use crate::wire::{Error, Result};
 #[derive(Debug, Clone, Default)]
 pub struct KnownHosts {
     entries: Vec<(bool, Vec<String>, String)>, // (revoked, host patterns, "alg base64")
+    cas: Vec<(Vec<String>, Vec<u8>)>,          // @cert-authority: (host patterns, CA key blob)
 }
 
 /// The host name as written in known_hosts (`host` for port 22, else `[host]:port`).
@@ -25,6 +27,7 @@ pub fn host_pattern(host: &str, port: u16) -> String {
 impl KnownHosts {
     pub fn parse(text: &str) -> Self {
         let mut entries = Vec::new();
+        let mut cas = Vec::new();
         for line in text.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -33,22 +36,60 @@ impl KnownHosts {
             let mut f = line.split_whitespace();
             let mut first = f.next().unwrap_or("");
             let mut revoked = false;
+            let mut ca = false;
             if first.starts_with('@') {
-                if first == "@revoked" {
-                    revoked = true;
-                } else {
-                    continue; // @cert-authority: not supported
+                match first {
+                    "@revoked" => revoked = true,
+                    "@cert-authority" => ca = true,
+                    _ => continue,
                 }
                 first = f.next().unwrap_or("");
+            }
+            if ca {
+                if let (Some(_alg), Some(b64)) = (f.next(), f.next()) {
+                    if let Some(blob) = rstd_crypto::b64_decode(b64) {
+                        cas.push((first.split(',').map(str::to_string).collect(), blob));
+                    }
+                }
+                continue;
             }
             let (Some(alg), Some(b64)) = (f.next(), f.next()) else { continue };
             entries.push((revoked, first.split(',').map(str::to_string).collect(), format!("{alg} {b64}")));
         }
-        KnownHosts { entries }
+        KnownHosts { entries, cas }
     }
 
     pub fn load(path: impl AsRef<std::path::Path>) -> Result<Self> {
         Ok(Self::parse(&std::fs::read_to_string(path)?))
+    }
+
+    /// For a host certificate: `Ok(())` if an `@cert-authority` line for this
+    /// host names the certificate's CA and the certificate checks out
+    /// ([`HostCert::check`] at the current time), or, failing that, if the
+    /// certified key itself is listed for the host (as OpenSSH falls back).
+    /// A revoked certified key or CA key is always refused.
+    pub fn verify_cert(&self, host: &str, port: u16, cert: &crate::cert::HostCert) -> Result<()> {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        self.verify_cert_at(host, port, cert, now)
+    }
+
+    /// [`KnownHosts::verify_cert`] at a given Unix time (for tests).
+    pub fn verify_cert_at(&self, host: &str, port: u16, cert: &crate::cert::HostCert, now: u64) -> Result<()> {
+        for (revoked, _, k) in &self.entries {
+            if !*revoked {
+                continue;
+            }
+            let blob = k.split_whitespace().nth(1).and_then(rstd_crypto::b64_decode);
+            if blob.as_deref() == Some(cert.ca_blob.as_slice()) || PublicKey::from_openssh(k).ok().as_ref() == Some(&cert.key) {
+                return Err(Error::HostKeyMismatch { fingerprint: format!("{} (revoked)", cert.key.fingerprint()) });
+            }
+        }
+        let pat = host_pattern(host, port);
+        let trusted_ca = self.cas.iter().any(|(hosts, ca)| *ca == cert.ca_blob && host_matches(hosts, &pat));
+        if trusted_ca {
+            return cert.check(host, now);
+        }
+        self.verify(host, port, &cert.key)
     }
 
     /// `Ok(())` only if an entry for this host has exactly this key.

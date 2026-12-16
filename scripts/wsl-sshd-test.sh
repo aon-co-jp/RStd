@@ -9,6 +9,8 @@ D=$(mktemp -d /tmp/rstd-sshd.XXXXXX)
 ssh-keygen -q -t ed25519 -N "" -f "$D/host_ed25519"
 ssh-keygen -q -t ed25519 -N "" -f "$D/client_ed25519"
 ssh-keygen -q -t ed25519 -N "" -f "$D/other_ed25519"
+ssh-keygen -q -t ed25519 -N "" -f "$D/host_ca"
+ssh-keygen -q -s "$D/host_ca" -h -I rstd-test-host -n 127.0.0.1 -V -5m:+1d "$D/host_ed25519.pub"
 ssh-keygen -q -t rsa -b 3072 -m PEM -N "" -f "$D/client_rsa_pem"
 ssh-keygen -q -t rsa -b 2048 -N "" -f "$D/client_rsa_openssh"
 USER_NAME=rstdtest
@@ -23,6 +25,7 @@ cat > "$D/sshd_config" <<CFG
 ListenAddress 127.0.0.1
 Port $PORT
 HostKey $D/host_ed25519
+HostCertificate $D/host_ed25519-cert.pub
 PidFile $D/sshd.pid
 AuthorizedKeysFile .ssh/authorized_keys
 PasswordAuthentication no
@@ -30,7 +33,7 @@ KbdInteractiveAuthentication no
 PubkeyAuthentication yes
 UsePAM no
 KexAlgorithms curve25519-sha256,curve25519-sha256@libssh.org
-HostKeyAlgorithms ssh-ed25519
+HostKeyAlgorithms ssh-ed25519-cert-v01@openssh.com,ssh-ed25519
 PubkeyAcceptedAlgorithms ssh-ed25519,rsa-sha2-256
 Ciphers chacha20-poly1305@openssh.com,aes256-ctr,aes128-ctr
 MACs hmac-sha2-256-etm@openssh.com,hmac-sha2-512-etm@openssh.com,hmac-sha2-256,hmac-sha2-512
@@ -46,5 +49,7 @@ cp "$D/client_ed25519" "$OUT/id_ed25519"
 cp "$D/client_rsa_pem" "$OUT/id_rsa_pem"; cp "$D/client_rsa_openssh" "$OUT/id_rsa"
 echo "[127.0.0.1]:$PORT $(cut -d' ' -f1,2 "$D/host_ed25519.pub")" > "$OUT/known_hosts"
 echo "[127.0.0.1]:$PORT $(cut -d' ' -f1,2 "$D/other_ed25519.pub")" > "$OUT/wrong_known_hosts"
+echo "@cert-authority [127.0.0.1]:$PORT $(cut -d' ' -f1,2 "$D/host_ca.pub")" > "$OUT/ca_known_hosts"
+echo "@cert-authority [127.0.0.1]:$PORT $(cut -d' ' -f1,2 "$D/other_ed25519.pub")" > "$OUT/wrong_ca_known_hosts"
 echo "$USER_NAME" > "$OUT/user"; echo "$PORT" > "$OUT/port"; echo "$D" > "$OUT/sshd_dir"
 echo "sshd up on 127.0.0.1:$PORT ($D)"
