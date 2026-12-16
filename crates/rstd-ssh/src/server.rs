@@ -126,7 +126,7 @@ impl AuthKey {
         Self::from_blob(&blob)
     }
 
-    fn verify(&self, alg: &str, data: &[u8], sig_blob: &[u8]) -> bool {
+    pub(crate) fn verify(&self, alg: &str, data: &[u8], sig_blob: &[u8]) -> bool {
         match self {
             AuthKey::Ed25519(k) => alg == ED25519 && k.verify_ssh_signature(data, sig_blob),
             AuthKey::Rsa { n, e } => {

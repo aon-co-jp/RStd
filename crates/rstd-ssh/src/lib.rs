@@ -21,6 +21,7 @@
 //! leaks key bits through cache timing, and a constant-time bitsliced AES
 //! has not been written and verified yet.
 
+pub mod cert;
 pub mod client;
 pub mod keys;
 pub mod known_hosts;
@@ -38,7 +39,7 @@ pub use wire::{Error, Result};
 /// Re-export of the primitives (also usable directly as `rstd_crypto`).
 pub mod crypto {
     pub use rstd_crypto::{
-        ct_eq, ed25519_public, ed25519_sign, ed25519_verify, os_random, x25519, x25519_public, x25519_shared,
+        b64_decode, b64_encode, ct_eq, ed25519_public, ed25519_sign, ed25519_verify, os_random, x25519, x25519_public, x25519_shared,
         HmacSha256, HmacSha512, OpenSshChaCha, Sha256, Sha512, X25519_BASEPOINT,
     };
 }

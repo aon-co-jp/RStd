@@ -228,3 +228,19 @@ fn aes_ctr_with_every_mac() {
         }
     }
 }
+
+#[test]
+fn host_certificate_via_cert_authority() {
+    let e = need_env!();
+    // trusted only through @cert-authority (no plain key line)
+    let mut h = connect(&e, "ca_known_hosts").expect("certificate accepted");
+    let key = PrivateKey::from_openssh(&std::fs::read_to_string(e.dir.join("id_ed25519")).unwrap()).unwrap();
+    assert!(h.authenticate_publickey(&e.user, &key).unwrap());
+    let mut ch = h.channel_open_session().unwrap();
+    let (out, _, _) = ch.exec_collect("echo cert-ok").unwrap();
+    assert_eq!(String::from_utf8_lossy(&out), "cert-ok\n");
+    h.rekey_now().unwrap();
+    // a different CA is refused; the plain known_hosts entry still works
+    assert!(connect(&e, "wrong_ca_known_hosts").is_err());
+    assert!(connect(&e, "known_hosts").is_ok());
+}

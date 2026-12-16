@@ -110,6 +110,14 @@ impl Default for Config {
 pub trait Handler {
     /// Return `Ok(true)` to trust the key; `Ok(false)` or an error aborts.
     fn check_server_key(&mut self, server_public_key: &PublicKey) -> Result<bool>;
+
+    /// Called instead of `check_server_key` when the server presents a host
+    /// certificate (`ssh-ed25519-cert-v01@openssh.com`). The default checks
+    /// the certified key with `check_server_key`, so handlers that pin keys
+    /// (for example trust-on-first-use) behave as before.
+    fn check_server_cert(&mut self, cert: &crate::cert::HostCert) -> Result<bool> {
+        self.check_server_key(cert.key())
+    }
 }
 
 /// Checks the host key against an OpenSSH `known_hosts` file.
@@ -128,6 +136,10 @@ impl KnownHostsHandler {
 impl Handler for KnownHostsHandler {
     fn check_server_key(&mut self, key: &PublicKey) -> Result<bool> {
         self.known_hosts.verify(&self.host, self.port, key).map(|()| true)
+    }
+
+    fn check_server_cert(&mut self, cert: &crate::cert::HostCert) -> Result<bool> {
+        self.known_hosts.verify_cert(&self.host, self.port, cert).map(|()| true)
     }
 }
 
@@ -208,7 +220,10 @@ pub fn connect<A: ToSocketAddrs, H: Handler>(config: Arc<Config>, addrs: A, mut 
     }
     let neg = read_server_kexinit(&mut t, &i_s, &config.kex, &config.ciphers, &config.macs)?;
     let strict = neg.strict;
-    let mut check = |k: &PublicKey| handler.check_server_key(k);
+    let mut check = |k: HostKeyRef<'_>| match k {
+        HostKeyRef::Plain(k) => handler.check_server_key(k),
+        HostKeyRef::Cert(c) => handler.check_server_cert(c),
+    };
     let (session_id, server_key) = run_kex(&mut t, &config.client_id, &server_version, &i_c, &i_s, &neg, !strict, strict, None, &mut check)?;
 
     let mut h = Handle {
@@ -252,15 +267,22 @@ fn our_kexinit(initial: bool, kex: &[String], ciphers: &[String], macs: &[String
     w.byte(msg::KEXINIT).raw(&cookie);
     let c = ciphers.join(",");
     let m = macs.join(",");
-    w.str(&name_list(&kex_list)).str(ED25519).str(&c).str(&c);
+    w.str(&name_list(&kex_list)).str(&format!("{},{ED25519}", crate::cert::ED25519_CERT)).str(&c).str(&c);
     w.str(&m).str(&m).str("none").str("none").str("").str("");
     w.bool(false).u32(0);
     w.0
 }
 
+/// The host key presented in a key exchange.
+enum HostKeyRef<'a> {
+    Plain(&'a PublicKey),
+    Cert(&'a crate::cert::HostCert),
+}
+
 /// Algorithms agreed in one KEXINIT exchange.
 struct Negotiated {
     strict: bool,
+    hostkey: String,
     kex: String,
     enc_cs: String,
     enc_sc: String,
@@ -288,7 +310,7 @@ fn read_server_kexinit(t: &mut Transport, i_s: &[u8], kex: &[String], ciphers: &
     let _ = (r.str()?, r.str()?);
     let first_follows = r.bool()?;
     let kex_alg = choose("kex", &kex, s_kex)?;
-    choose("host key", &[ED25519], s_hostkey)?;
+    let hostkey = choose("host key", &[crate::cert::ED25519_CERT, ED25519], s_hostkey)?;
     let enc_cs = choose("cipher (client to server)", &ciphers, s_enc_cs)?;
     let enc_sc = choose("cipher (server to client)", &ciphers, s_enc_sc)?;
     let mac_cs = choose("mac (client to server)", &macs, s_mac_cs)?;
@@ -299,7 +321,7 @@ fn read_server_kexinit(t: &mut Transport, i_s: &[u8], kex: &[String], ciphers: &
         t.recv()?;
     }
     let strict = s_kex.split(',').any(|a| a == KEX_STRICT_S);
-    Ok(Negotiated { strict, kex: kex_alg, enc_cs, enc_sc, mac_cs, mac_sc })
+    Ok(Negotiated { strict, hostkey, kex: kex_alg, enc_cs, enc_sc, mac_cs, mac_sc })
 }
 
 pub(crate) fn make_cipher(enc: &str, mac: &str, iv: &[u8; 64], key: &[u8; 64], mac_key: &[u8; 64]) -> Cipher {
@@ -329,7 +351,7 @@ fn run_kex(
     allow_noise: bool,
     reset_seq: bool,
     session_id: Option<&[u8]>,
-    check: &mut dyn FnMut(&PublicKey) -> Result<bool>,
+    check: &mut dyn FnMut(HostKeyRef<'_>) -> Result<bool>,
 ) -> Result<(Vec<u8>, PublicKey)> {
     let mut e = [0u8; 32];
     os_random(&mut e);
@@ -371,8 +393,16 @@ fn run_kex(
         (&s_reply[..0], s_reply)
     };
     let q_s: [u8; 32] = q_s.try_into().or_else(|_| proto("bad server ephemeral key length"))?;
-    let server_key = PublicKey::from_blob(k_s)?;
-    if !check(&server_key)? {
+    let (server_key, ok) = if neg.hostkey == crate::cert::ED25519_CERT {
+        let cert = crate::cert::HostCert::from_blob(k_s)?;
+        let ok = check(HostKeyRef::Cert(&cert))?;
+        (cert.key, ok)
+    } else {
+        let k = PublicKey::from_blob(k_s)?;
+        let ok = check(HostKeyRef::Plain(&k))?;
+        (k, ok)
+    };
+    if !ok {
         return Err(Error::UnknownHostKey { fingerprint: server_key.fingerprint() });
     }
     let k = x25519_shared(&e, &q_s).ok_or_else(|| Error::Protocol("invalid server ephemeral key".into()))?;
@@ -544,7 +574,11 @@ impl Handle {
         };
         let neg = read_server_kexinit(&mut self.t, &i_s, &self.kex, &self.ciphers, &self.macs)?;
         let expected = self.server_key.clone();
-        let mut check = |k: &PublicKey| -> Result<bool> {
+        let mut check = |k: HostKeyRef<'_>| -> Result<bool> {
+            let k = match k {
+                HostKeyRef::Plain(k) => k,
+                HostKeyRef::Cert(c) => &c.key,
+            };
             if *k == expected {
                 Ok(true)
             } else {
