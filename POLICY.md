@@ -60,3 +60,11 @@ Require an initialization and ownership argument for every raw copy. Benchmark b
 Prefer safe slices. Document allocation bounds, alignment, initialized length, overlap and ownership before any unsafe access.
 
 安全なスライスを優先し、unsafe 操作の前に確保範囲、整列、初期化済みの長さ、領域の重複、所有権を明記します。
+
+## Open choice / 未決の選択肢
+
+Safe slices simplify ownership checks. MaybeUninit may avoid redundant initialization but adds partial-write obligations.
+
+安全なスライスは所有権の検証が容易です。MaybeUninit は重複初期化を省ける場合がありますが、部分書き込みの管理が必要です。
+
+Keep the current default until the trial in PORTING.md records benefits, costs and a rollback path. / PORTING.md の試行で利点、費用、戻し方を記録するまでは現行の既定値を維持します。
