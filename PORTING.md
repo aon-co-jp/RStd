@@ -248,3 +248,11 @@
 ## 2026-12-16 一括置き換えの続き(WSL) / Bulk replacement, WSL round
 - (ja) 上の「未実施」のうち WSL Ubuntu 24.04 で構築できた open-web-server(anyhow・thiserror・rand、試験 275、be54c10)、open-cuda(anyhow・thiserror、174、547c0ed)、open-bar(thiserror、60、3801349。実機音声の4試験は置き換え前から失敗)を push した。合計 38 リポジトリ。影響: be54c10 で open-web-server-wire の anyhow が rstd-anyhow になり、本家 anyhow を使う RPoem の open-runo-router が `?` で変換できず構築に失敗した。RPoem ebbceb2 の明示的な変換で解消済み。公開 API に anyhow の型を出すクレートは、利用側も確認してから差し替えること。残りは置き換え前のコードが WSL でも構築できないため未実施。aruaru-db と open-cg-cad は、C ドライブの空き不足(0.1 GB)で WSL が I/O エラーになり中断した。
 - (en) Of the repositories listed as not done above, three built on WSL Ubuntu 24.04 and were pushed: open-web-server (anyhow, thiserror, rand; 275 tests; be54c10), open-cuda (anyhow, thiserror; 174; 547c0ed) and open-bar (thiserror; 60; 3801349; four real-audio-device tests already failed before the change). Total: 38 repositories. Side effect: be54c10 moved open-web-server-wire to rstd-anyhow, and RPoem's open-runo-router, which uses upstream anyhow, stopped compiling because `?` could not convert the error. RPoem ebbceb2 fixes it with an explicit conversion. For a crate that exposes anyhow types in its public API, check its consumers before swapping. The rest are not done because their unchanged code does not build on WSL either. Work on aruaru-db and open-cg-cad stopped when drive C ran out of space (0.1 GB free) and WSL started returning I/O errors.
+
+## RStd — migration checklist / 移行時の確認
+
+Compare `rstd-regex` with `regex` 1.x on empty matches, Unicode text and capture groups. Check byte offsets as well as matched text.
+
+空一致、Unicode 文字列、キャプチャグループについて `rstd-regex` と `regex` 1.x を比較します。一致文字列とバイト位置を確認します。
+
+Record the revision, environment, expected and actual results. / 対象コミット、環境、期待値、実測値を記録します。

@@ -44,3 +44,9 @@
 ## 秘密鍵ファイルの扱い / Private key files (2026-12-11)
 **日本語**: パスフレーズは呼び出し側がファイルか環境変数から渡し、誤りの文言やログに出さない。導出した鍵は使い終えたら 0 で上書きする。認証付き暗号(GCM・ChaCha20-Poly1305)はタグを定数時間で照合してから復号する。弱い形式(DES-EDE3-CBC・PBES1)は読まず、`ssh-keygen -p` での作り直しを案内する。試験用の鍵は使い捨てで、パスフレーズは試験コードに書いた固定の文字列だけ。
 **English**: Callers pass the passphrase from a file or environment variable; it never appears in errors or logs. Derived keys are zeroed after use. Authenticated ciphers (GCM, ChaCha20-Poly1305) check the tag in constant time before decrypting. Weak formats (DES-EDE3-CBC, PBES1) are not read; the error points to re-encrypting with `ssh-keygen -p`. Test keys are throwaway, with only the fixed passphrase written in the test code.
+
+## RStd — acceptance criteria / 判定基準
+
+Document unsupported patterns and test downstream callers before claiming compatibility.
+
+未対応のパターンを明記し、互換性を示す前に利用側でも検証します。
