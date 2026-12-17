@@ -13,3 +13,13 @@ Document unsupported patterns and test downstream callers before claiming compat
 未対応のパターンを明記し、互換性を示す前に利用側でも検証します。
 
 Keep API changes backward compatible and versionless. Do not introduce REST. Report checks run and checks skipped. Keep existing translations aligned. Ask before adding README.japan.md.
+
+## RStd — proposal review / 設計案の確認
+
+Require an initialization and ownership argument for every raw copy. Benchmark before introducing unsafe code.
+
+生ポインターのコピーには初期化と所有権の根拠を示し、unsafe 導入前に性能を測定します。
+
+Check [PORTING.md](PORTING.md) and [POLICY.md](POLICY.md). Keep proposals separate from measured results. / 設計案と実測結果を区別します。 Maintain existing README translations together. / 既存の各言語版 README を同期します。
+
+[RStd](MEMORY.md)
