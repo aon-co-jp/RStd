@@ -40,3 +40,15 @@ Use `mem::take` for a default replacement, `mem::replace` for a supplied replace
 C 互換配置にはパディングがあり得ます。透過表現は規則に従って内部フィールドの配置を保ちます。どちらも通信形式の互換性までは保証しません。bytemuck ではゼロ値の有効性と Pod の条件を区別し、外部スライスには失敗を返せる変換を使います。zerocopy ではビット列の検査が必要なら TryFromBytes、任意のビット列が有効なら FromBytes、出力には IntoBytes を検討します。バイト順、サイズ、整列、寿命を明示し、欠損、位置ずれ、両方のバイト順を試してから速度を測ります。
 
 [Slice](https://doc.rust-lang.org/std/primitive.slice.html) · [Raw copy](https://doc.rust-lang.org/std/ptr/fn.copy_nonoverlapping.html) · [Byte fill](https://doc.rust-lang.org/std/ptr/fn.write_bytes.html) · [MaybeUninit](https://doc.rust-lang.org/std/mem/union.MaybeUninit.html) · [NonNull](https://doc.rust-lang.org/std/ptr/struct.NonNull.html) · [FFI slices](https://doc.rust-lang.org/std/slice/fn.from_raw_parts.html) · [Pod](https://docs.rs/bytemuck/latest/bytemuck/trait.Pod.html) · [zerocopy](https://github.com/google/zerocopy/blob/main/zerocopy/README.md)
+
+## Open choice / 未決の選択肢
+
+Safe slices simplify ownership checks. MaybeUninit may avoid redundant initialization but adds partial-write obligations.
+
+安全なスライスは所有権の検証が容易です。MaybeUninit は重複初期化を省ける場合がありますが、部分書き込みの管理が必要です。
+
+**Trial proposal / 試行案**
+
+Keep slices by default. Consider uninitialized storage only with a measured gain and verified failure cleanup.
+
+スライスを基本とし、性能改善を実測して失敗時の後始末を検証できた箇所だけ未初期化領域を検討します。

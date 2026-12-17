@@ -268,3 +268,17 @@ Require an initialization and ownership argument for every raw copy. Benchmark b
 生ポインターのコピーには初期化と所有権の根拠を示し、unsafe 導入前に性能を測定します。
 
 [RStd](MEMORY.md)
+
+## Open choice / 未決の選択肢
+
+Safe slices simplify ownership checks. MaybeUninit may avoid redundant initialization but adds partial-write obligations.
+
+安全なスライスは所有権の検証が容易です。MaybeUninit は重複初期化を省ける場合がありますが、部分書き込みの管理が必要です。
+
+**Trial proposal / 試行案**
+
+Keep slices by default. Consider uninitialized storage only with a measured gain and verified failure cleanup.
+
+スライスを基本とし、性能改善を実測して失敗時の後始末を検証できた箇所だけ未初期化領域を検討します。
+
+Record the baseline, identical input, observed difference and reversal condition. / 基準構成、共通入力、実測差、元に戻す条件を記録します。

@@ -71,3 +71,15 @@ Use safe slices as the reference for byte operations. Compare overlapping moves 
 バイト操作の基準は安全なスライスです。重複領域の前後両方向への移動を比較し、型付きの値の充填とバイト反復を区別します。
 
 [RStd](MEMORY.md)
+
+## Open choice / 未決の選択肢
+
+Safe slices simplify ownership checks. MaybeUninit may avoid redundant initialization but adds partial-write obligations.
+
+安全なスライスは所有権の検証が容易です。MaybeUninit は重複初期化を省ける場合がありますが、部分書き込みの管理が必要です。
+
+**Trial proposal / 試行案**
+
+Keep slices by default. Consider uninitialized storage only with a measured gain and verified failure cleanup.
+
+スライスを基本とし、性能改善を実測して失敗時の後始末を検証できた箇所だけ未初期化領域を検討します。
