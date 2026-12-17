@@ -63,3 +63,11 @@ Compare `rstd-regex` with `regex` 1.x on empty matches, Unicode text and capture
 空一致、Unicode 文字列、キャプチャグループについて `rstd-regex` と `regex` 1.x を比較します。一致文字列とバイト位置を確認します。
 
 [PORTING.md](PORTING.md) · [POLICY.md](POLICY.md) · [AGENTS.md](AGENTS.md)
+
+## Design proposal / 設計案
+
+Use safe slices as the reference for byte operations. Compare overlapping moves in both directions and distinguish typed fills from repeated bytes.
+
+バイト操作の基準は安全なスライスです。重複領域の前後両方向への移動を比較し、型付きの値の充填とバイト反復を区別します。
+
+[RStd](MEMORY.md)

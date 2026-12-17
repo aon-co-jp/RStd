@@ -50,3 +50,13 @@
 Document unsupported patterns and test downstream callers before claiming compatibility.
 
 未対応のパターンを明記し、互換性を示す前に利用側でも検証します。
+
+## RStd — design review / 設計審査
+
+Require an initialization and ownership argument for every raw copy. Benchmark before introducing unsafe code.
+
+生ポインターのコピーには初期化と所有権の根拠を示し、unsafe 導入前に性能を測定します。
+
+Prefer safe slices. Document allocation bounds, alignment, initialized length, overlap and ownership before any unsafe access.
+
+安全なスライスを優先し、unsafe 操作の前に確保範囲、整列、初期化済みの長さ、領域の重複、所有権を明記します。

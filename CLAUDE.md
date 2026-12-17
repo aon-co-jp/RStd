@@ -63,3 +63,11 @@ Document unsupported patterns and test downstream callers before claiming compat
 未対応のパターンを明記し、互換性を示す前に利用側でも検証します。
 
 Use the checks in [AGENTS.md](AGENTS.md) for Claude, ChatGPT and Codex. / Claude、ChatGPT、Codex で同じ確認手順を使います。
+
+## RStd — proposal review / 設計案の確認
+
+Require an initialization and ownership argument for every raw copy. Benchmark before introducing unsafe code.
+
+生ポインターのコピーには初期化と所有権の根拠を示し、unsafe 導入前に性能を測定します。
+
+Check [PORTING.md](PORTING.md) and [POLICY.md](POLICY.md). Keep proposals separate from measured results. / 設計案と実測結果を区別します。 [AGENTS.md](AGENTS.md)

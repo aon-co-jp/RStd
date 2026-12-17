@@ -256,3 +256,15 @@ Compare `rstd-regex` with `regex` 1.x on empty matches, Unicode text and capture
 空一致、Unicode 文字列、キャプチャグループについて `rstd-regex` と `regex` 1.x を比較します。一致文字列とバイト位置を確認します。
 
 Record the revision, environment, expected and actual results. / 対象コミット、環境、期待値、実測値を記録します。
+
+## RStd — proposed migration trial / 移行試験案
+
+Use safe slices as the reference for byte operations. Compare overlapping moves in both directions and distinguish typed fills from repeated bytes.
+
+Require an initialization and ownership argument for every raw copy. Benchmark before introducing unsafe code.
+
+バイト操作の基準は安全なスライスです。重複領域の前後両方向への移動を比較し、型付きの値の充填とバイト反復を区別します。
+
+生ポインターのコピーには初期化と所有権の根拠を示し、unsafe 導入前に性能を測定します。
+
+[RStd](MEMORY.md)
